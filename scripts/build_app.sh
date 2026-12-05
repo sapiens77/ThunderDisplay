@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="ThunderDisplay"
-VERSION="0.4.0"
+VERSION="0.4.1"
 BUNDLE_ID="${TD_BUNDLE_ID:-io.github.sapiens77.thunderdisplay}"
 BUILD_DIR="$ROOT_DIR/.build/release"
 DIST_DIR="$ROOT_DIR/dist"

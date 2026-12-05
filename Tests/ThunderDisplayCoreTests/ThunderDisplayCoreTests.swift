@@ -8,7 +8,7 @@ import os
 final class ThunderDisplayCoreTests: XCTestCase {
 
     func testVersionMetadata() {
-        XCTAssertEqual(ThunderDisplayVersion.current, "0.4.0")
+        XCTAssertEqual(ThunderDisplayVersion.current, "0.4.1")
         XCTAssertEqual(ThunderDisplayVersion.protocolVersion, 1)
         XCTAssertEqual(ThunderDisplayVersion.bonjourServiceType, "_thunderdisplay._tcp")
         // Verify odd encoder dimensions are normalized to even for NV12/HEVC compatibility.
@@ -120,6 +120,23 @@ final class ThunderDisplayCoreTests: XCTestCase {
         let metalView = TDMetalSurfaceView(frame: NSRect(x: 0, y: 0, width: 320, height: 180), edrEnabled: true)
         XCTAssertNotNil(metalView, "Apple Silicon Metal EDR surface view must initialize cleanly")
         XCTAssertTrue(metalView?.edrEnabled == true)
+    }
+
+    func testCursorStatePayloadRoundTrip() throws {
+        let original = TDCursorStatePayload(visible: true, style: 2, normalizedX: 0.37525, normalizedY: 0.8125)
+        let bytes = original.serialize()
+        XCTAssertEqual(bytes.count, TDCursorStatePayload.byteSize)
+
+        let decoded = try TDCursorStatePayload.deserialize(from: bytes)
+        XCTAssertEqual(decoded.visible, true)
+        XCTAssertEqual(decoded.style, 2)
+        XCTAssertEqual(decoded.normalizedX, 0.37525, accuracy: 0.00001)
+        XCTAssertEqual(decoded.normalizedY, 0.8125, accuracy: 0.00001)
+
+        let pkt = TDPacket(type: .cursorState, streamID: 1, payload: bytes)
+        let hdr = try TDFrameHeader.deserialize(from: pkt.header.serialize())
+        XCTAssertEqual(hdr.type, .cursorState)
+        XCTAssertEqual(hdr.streamID, 1)
     }
 
     func testAudioPacketPayloadRoundTripAndPCMBuffer() throws {

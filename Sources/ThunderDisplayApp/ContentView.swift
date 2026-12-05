@@ -176,9 +176,10 @@ private struct HostDashboardView: View {
                                 .foregroundStyle(.secondary)
                         }
 
-                        HStack(spacing: 18) {
-                            Toggle("🔊 시스템 오디오 동시 전송 (48kHz PCM)", isOn: $controller.audioStreamingEnabled)
-                            Toggle("앱 실행 시 Host 자동 시작", isOn: $controller.autoStartOnLaunch)
+                        HStack(spacing: 16) {
+                            Toggle("⚡ 0.5ms 하드웨어 커서 릴레이", isOn: $controller.hardwareCursorRelayEnabled)
+                            Toggle("🔊 시스템 오디오 (48kHz)", isOn: $controller.audioStreamingEnabled)
+                            Toggle("실행 시 Host 자동 시작", isOn: $controller.autoStartOnLaunch)
                             Toggle("로그인 시 자동 실행", isOn: Binding(
                                 get: { controller.launchAtLogin },
                                 set: { controller.setLaunchAtLogin($0) }

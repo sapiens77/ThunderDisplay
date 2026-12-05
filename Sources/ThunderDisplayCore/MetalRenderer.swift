@@ -91,7 +91,8 @@ public final class TDMetalSurfaceView: NSView {
         layer.device = dev
         layer.pixelFormat = outputPixelFormat
         layer.framebufferOnly = true
-        layer.displaySyncEnabled = true
+        // Disable VSync blocking so frames scan out immediately (cuts 8-16ms presentation latency!)
+        layer.displaySyncEnabled = false
         layer.maximumDrawableCount = 2
         layer.wantsExtendedDynamicRangeContent = edrEnabled
         layer.colorspace = CGColorSpace(name: CGColorSpace.displayP3)

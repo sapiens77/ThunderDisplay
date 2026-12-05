@@ -46,6 +46,9 @@ public final class TDHostController {
     public var autoStartOnLaunch: Bool {
         didSet { prefs.hostAutoStartOnLaunch = autoStartOnLaunch }
     }
+    public var hardwareCursorRelayEnabled: Bool {
+        didSet { prefs.hostHardwareCursorRelay = hardwareCursorRelayEnabled }
+    }
     public var launchAtLogin: Bool = false
 
     public var statusMessage: String = "대기 중"
@@ -64,6 +67,8 @@ public final class TDHostController {
     private let videoChannelLock = OSAllocatedUnfairLock(initialState: [UInt16: TDConnection]())
     private let virtualDisplayManager = TDVirtualDisplayManager()
     private var capturePipelines: [UInt16: TDScreenCapturePipeline] = [:]
+    private let cursorTracker = TDLiveCursorTracker()
+    private var hostMouseMonitor: Any?
     private var selfTestWindow: TDDisplayRenderWindow?
     private var statsTimer: Timer?
     private var prevSnapshots: [UInt16: (frames: UInt64, bytes: UInt64, time: Date)] = [:]
@@ -77,6 +82,7 @@ public final class TDHostController {
         self.colorSpace = preferences.hostColorSpace
         self.audioStreamingEnabled = preferences.hostAudioStreamingEnabled
         self.autoStartOnLaunch = preferences.hostAutoStartOnLaunch
+        self.hardwareCursorRelayEnabled = preferences.hostHardwareCursorRelay
         self.launchAtLogin = TDLoginItemManager.isEnabled
         refreshEnvironment()
     }
@@ -368,6 +374,7 @@ public final class TDHostController {
 
         let controlConn = activeControlConnection
         let channelLock = videoChannelLock
+        var createdVirtualMap: [UInt16: CGDirectDisplayID] = [:]
 
         for (index, spec) in monitors.enumerated() {
             do {
@@ -376,6 +383,7 @@ public final class TDHostController {
                         self?.appendLog("가상 모니터 #\(terminatedID + 1) 종료됨.")
                     }
                 }
+                createdVirtualMap[spec.streamID] = vDisp.displayID
                 appendLog("가상 모니터 생성: #\(spec.streamID + 1) \(spec.name) [\(spec.summaryLabel), \(colorSpace.shortTag)] (ID=\(vDisp.displayID))")
 
                 let encConfig = TDEncoderConfig(
@@ -395,6 +403,7 @@ public final class TDHostController {
                     displayID: vDisp.displayID,
                     encoderConfig: encConfig,
                     captureAudio: shouldCaptureAudio,
+                    showsCursor: !hardwareCursorRelayEnabled,
                     onPackets: { packets in
                         // Route through dedicated per-display TCP socket if bound, else control socket.
                         let targetConn = channelLock.withLock { $0[sid] } ?? controlConn
@@ -453,6 +462,24 @@ public final class TDHostController {
                     activeControlConnection?.send(pkt)
                 }
             }
+        }
+
+        // Start 240Hz + event-driven zero-latency hardware cursor relay if enabled
+        if hardwareCursorRelayEnabled && !createdVirtualMap.isEmpty {
+            cursorTracker.start(virtualDisplays: createdVirtualMap) { pkt in
+                controlConn?.send(pkt)
+            }
+            if hostMouseMonitor == nil {
+                let tracker = cursorTracker
+                hostMouseMonitor = NSEvent.addGlobalMonitorForEvents(
+                    matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+                ) { _ in
+                    tracker.poke()
+                }
+            }
+            appendLog("⚡ 0.5ms 하드웨어 커서 릴레이 활성화 (\(createdVirtualMap.count)대 모니터)")
+        } else {
+            cursorTracker.stop()
         }
     }
 
@@ -552,6 +579,11 @@ public final class TDHostController {
     }
 
     private func stopAllStreams() async {
+        cursorTracker.stop()
+        if let mon = hostMouseMonitor {
+            NSEvent.removeMonitor(mon)
+            hostMouseMonitor = nil
+        }
         let pipes = capturePipelines
         capturePipelines.removeAll()
         for (_, pipe) in pipes {
@@ -880,6 +912,11 @@ public final class TDClientController {
                 win?.enqueueLosslessTileFrame(packet)
             case .audioFrame:
                 audio.enqueueAudioPacket(packet)
+            case .cursorState:
+                if let cursor = try? TDCursorStatePayload.deserialize(from: packet.payload) {
+                    let win = videoLock.withLock { $0.windows[packet.header.streamID] }
+                    win?.applyRemoteCursorState(cursor)
+                }
             default:
                 Task { @MainActor in
                     self?.handleControlOrPingPacket(packet)

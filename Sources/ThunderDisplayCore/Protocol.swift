@@ -8,6 +8,7 @@ public enum TDPacketType: UInt8, Sendable, Equatable {
     case pong = 5
     case audioFrame = 6
     case losslessTileFrame = 7
+    case cursorState = 8
 }
 
 public struct TDFrameFlags: OptionSet, Sendable, Equatable {
@@ -377,6 +378,46 @@ public struct TDVideoFormatPayload: Sendable, Equatable {
             parameterSets: sets,
             is10Bit: is10Bit
         )
+    }
+}
+
+/// 12-byte ultra-lightweight cursor state payload for ~0.5ms hardware cursor relay.
+/// Layout: [visible:1B][style:1B][normXMicro:4B][normYMicro:4B][reserved:2B]
+public struct TDCursorStatePayload: Sendable, Equatable {
+    public static let byteSize = 12
+    public static let scale: Double = 1_000_000.0
+
+    public let visible: Bool
+    public let style: UInt8
+    public let normalizedX: Double
+    public let normalizedY: Double
+
+    public init(visible: Bool, style: UInt8 = 0, normalizedX: Double, normalizedY: Double) {
+        self.visible = visible
+        self.style = style
+        self.normalizedX = max(0.0, min(1.0, normalizedX))
+        self.normalizedY = max(0.0, min(1.0, normalizedY))
+    }
+
+    public func serialize() -> Data {
+        var data = Data(capacity: Self.byteSize)
+        data.append(visible ? 1 : 0)
+        data.append(style)
+        data.appendBigEndian(UInt32((normalizedX * Self.scale).rounded()))
+        data.appendBigEndian(UInt32((normalizedY * Self.scale).rounded()))
+        data.appendBigEndian(UInt16(0))
+        return data
+    }
+
+    public static func deserialize(from data: Data) throws -> TDCursorStatePayload {
+        guard data.count >= Self.byteSize else {
+            throw TDProtocolError.invalidVideoFormatPayload
+        }
+        let visible = data[data.startIndex] != 0
+        let style = data[data.startIndex + 1]
+        let nx = Double(data.readBigEndianUInt32(at: 2)) / Self.scale
+        let ny = Double(data.readBigEndianUInt32(at: 6)) / Self.scale
+        return TDCursorStatePayload(visible: visible, style: style, normalizedX: nx, normalizedY: ny)
     }
 }
 

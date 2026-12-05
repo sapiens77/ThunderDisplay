@@ -30,6 +30,7 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
     public let displayID: CGDirectDisplayID
     public let encoderConfig: TDEncoderConfig
     public let captureAudio: Bool
+    public let showsCursor: Bool
 
     private let sampleQueue: DispatchQueue
     private let audioQueue: DispatchQueue
@@ -54,6 +55,7 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
         displayID: CGDirectDisplayID,
         encoderConfig: TDEncoderConfig,
         captureAudio: Bool = false,
+        showsCursor: Bool = true,
         onPackets: @escaping @Sendable ([TDPacket]) -> Void,
         onAudioPacket: (@Sendable (TDPacket) -> Void)? = nil,
         onError: @escaping @Sendable (String) -> Void
@@ -62,6 +64,7 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
         self.displayID = displayID
         self.encoderConfig = encoderConfig
         self.captureAudio = captureAudio
+        self.showsCursor = showsCursor
         self.onPackets = onPackets
         self.onAudioPacket = onAudioPacket
         self.onError = onError
@@ -118,14 +121,14 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
         streamConfig.pixelFormat = encoderConfig.capturePixelFormat
         streamConfig.colorSpaceName = (encoderConfig.colorSpace == .displayP3) ? CGColorSpace.displayP3 : CGColorSpace.sRGB
         streamConfig.scalesToFit = false
-        streamConfig.showsCursor = true
+        streamConfig.showsCursor = showsCursor
         streamConfig.capturesAudio = captureAudio
         if captureAudio {
             streamConfig.sampleRate = 48_000
             streamConfig.channelCount = 2
             streamConfig.excludesCurrentProcessAudio = true
         }
-        streamConfig.queueDepth = 5
+        streamConfig.queueDepth = 2
 
         self.activeFilter = filter
         self.activeStreamConfig = streamConfig

@@ -71,6 +71,11 @@ public final class TDUserPreferences: @unchecked Sendable {
         set { defaults.set(newValue, forKey: key("hostAutoStartOnLaunch")) }
     }
 
+    public var hostHardwareCursorRelay: Bool {
+        get { defaults.object(forKey: key("hostHardwareCursorRelay")) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: key("hostHardwareCursorRelay")) }
+    }
+
     // MARK: - Client Preferences
     public var clientHostIP: String {
         get { defaults.string(forKey: key("clientHostIP")) ?? "" }

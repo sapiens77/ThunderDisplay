@@ -139,19 +139,115 @@ public final class TDLiveCursorTracker: @unchecked Sendable {
     }
 }
 
-/// Centralized, process-wide hardware cursor coordinator on the Display Hub Mac.
-/// Owns the single macOS hardware cursor across 1..N attached physical monitors so multi-monitor
-/// windows never fight over global cursor hide refcounts or race on MainActor corner warps.
+/// Snapshot of the latest remote Host cursor position & visibility on the Display Hub Mac.
+public struct TDRemoteCursorSnapshot: Sendable, Equatable {
+    public let activeStreamID: UInt16?
+    public let isVisible: Bool
+    public let normalizedX: Double
+    public let normalizedY: Double
+
+    public init(activeStreamID: UInt16?, isVisible: Bool, normalizedX: Double, normalizedY: Double) {
+        self.activeStreamID = activeStreamID
+        self.isVisible = isVisible
+        self.normalizedX = normalizedX
+        self.normalizedY = normalizedY
+    }
+}
+
+/// Deterministic Retina vector macOS arrow cursor generator (immune to headless/no-mouse NSCursor nil images).
+public enum TDRemoteCursorSprite {
+    /// Logical canvas size in points (tip hotspot is at `(4, 4)` from top-left).
+    public static let canvasPoints: CGFloat = 28.0
+    public static let hotSpotTopLeft = CGPoint(x: 4.0, y: 4.0)
+
+    /// Anchor point in standard bottom-left CALayer coordinates so the arrow tip lands with 0px error.
+    public static var layerAnchorPoint: CGPoint {
+        CGPoint(
+            x: hotSpotTopLeft.x / canvasPoints,
+            y: 1.0 - (hotSpotTopLeft.y / canvasPoints)
+        )
+    }
+
+    /// Renders a crisp Retina macOS arrow pointer (black fill + white border + subtle shadow).
+    public static func makeArrowCursorImage(scale: CGFloat = 2.0) -> CGImage? {
+        let clampedScale = max(1.0, min(4.0, scale))
+        let pxSize = Int((canvasPoints * clampedScale).rounded())
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: nil,
+                  width: pxSize,
+                  height: pxSize,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              )
+        else {
+            return nil
+        }
+
+        ctx.scaleBy(x: clampedScale, y: clampedScale)
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+
+        // Convert top-left point offsets (relative to tip at hotSpotTopLeft) into bottom-left CGContext coordinates.
+        let tipX = hotSpotTopLeft.x
+        let tipY = hotSpotTopLeft.y
+        func pt(_ dx: CGFloat, _ dy: CGFloat) -> CGPoint {
+            CGPoint(x: tipX + dx, y: canvasPoints - (tipY + dy))
+        }
+
+        let arrowPath = CGMutablePath()
+        arrowPath.move(to: pt(0.0, 0.0))       // Tip
+        arrowPath.addLine(to: pt(0.0, 17.0))   // Left wing bottom
+        arrowPath.addLine(to: pt(4.1, 13.3))   // Inner left notch
+        arrowPath.addLine(to: pt(7.0, 19.4))   // Tail bottom-left
+        arrowPath.addLine(to: pt(9.5, 18.2))   // Tail bottom-right
+        arrowPath.addLine(to: pt(6.6, 12.1))   // Inner right notch
+        arrowPath.addLine(to: pt(11.6, 12.1))  // Right wing tip
+        arrowPath.closeSubpath()
+
+        // 1. Soft macOS pointer drop shadow + crisp white outer border
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0.0, height: -1.2),
+            blur: 1.8,
+            color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.45)
+        )
+        ctx.addPath(arrowPath)
+        ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+        ctx.setLineWidth(2.4)
+        ctx.setLineJoin(.miter)
+        ctx.setMiterLimit(6.0)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        // 2. Crisp white fill base (ensures opaque edge anti-aliasing) then jet-black pointer fill
+        ctx.addPath(arrowPath)
+        ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1))
+        ctx.fillPath()
+
+        return ctx.makeImage()
+    }
+}
+
+/// Centralized, process-wide Latest-Cursor-Wins coordinator on the Display Hub Mac.
+/// Drives a GPU-composited CALayer cursor overlay across 1..N monitors so the cursor is
+/// 100% guaranteed visible even on headless/mouse-less Display Hub Macs (`IOHIDPointingEventDevice == 0`)
+/// and regardless of which app is frontmost on the Display Hub Mac.
 public final class TDRemoteCursorCoordinator: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock(initialState: State())
     private let warpCursor: @Sendable (CGPoint) -> Void
     private let boundsForDisplay: @Sendable (CGDirectDisplayID) -> CGRect
-    private let onVisibilityChange: @Sendable (Bool) -> Void
+    private let onCursorUpdate: @Sendable () -> Void
 
     private struct State: Sendable {
         var displayMap: [UInt16: CGDirectDisplayID] = [:]
         var activeStreamID: UInt16? = nil
         var isVisible: Bool = false
+        var normalizedX: Double = 0
+        var normalizedY: Double = 0
+        var isUpdateScheduled: Bool = false
     }
 
     public init(
@@ -161,14 +257,13 @@ public final class TDRemoteCursorCoordinator: @unchecked Sendable {
         boundsForDisplay: @escaping @Sendable (CGDirectDisplayID) -> CGRect = { displayID in
             CGDisplayBounds(displayID)
         },
-        onVisibilityChange: @escaping @Sendable (Bool) -> Void = { _ in }
+        onCursorUpdate: @escaping @Sendable () -> Void = {}
     ) {
         self.warpCursor = warpCursor
         self.boundsForDisplay = boundsForDisplay
-        self.onVisibilityChange = onVisibilityChange
+        self.onCursorUpdate = onCursorUpdate
     }
 
-    /// Current atomic visibility state (safe to re-check on MainActor to drop stale async transitions).
     public var isVisible: Bool {
         lock.withLock { $0.isVisible }
     }
@@ -183,24 +278,42 @@ public final class TDRemoteCursorCoordinator: @unchecked Sendable {
         }
     }
 
-    /// Resets active cursor ownership (e.g. on disconnect or window rebuild).
-    public func reset() {
-        let shouldNotifyHide = lock.withLock { st -> Bool in
-            let wasVisible = st.isVisible
-            st.activeStreamID = nil
-            st.isVisible = false
-            return wasVisible
-        }
-        if shouldNotifyHide {
-            onVisibilityChange(false)
+    /// Reads the latest cursor snapshot and clears the coalescing flag for the next network update.
+    public func takeLatestSnapshot() -> TDRemoteCursorSnapshot {
+        lock.withLock { st in
+            st.isUpdateScheduled = false
+            return TDRemoteCursorSnapshot(
+                activeStreamID: st.activeStreamID,
+                isVisible: st.isVisible,
+                normalizedX: st.normalizedX,
+                normalizedY: st.normalizedY
+            )
         }
     }
 
-    /// Parks the OS cursor at the 1px bottom-right corner of the primary Display Hub monitor
-    /// when no virtual display currently holds the Host cursor.
-    public func parkAtCornerIfHidden() {
+    /// Resets active cursor ownership (e.g. on disconnect or window rebuild).
+    public func reset() {
+        let shouldNotify = lock.withLock { st -> Bool in
+            let wasVisible = st.isVisible
+            st.activeStreamID = nil
+            st.isVisible = false
+            st.normalizedX = 0
+            st.normalizedY = 0
+            if wasVisible && !st.isUpdateScheduled {
+                st.isUpdateScheduled = true
+                return true
+            }
+            return false
+        }
+        if shouldNotify {
+            onCursorUpdate()
+        }
+    }
+
+    /// Parks any local Display Hub OS cursor at the 1px bottom-right corner once on startup so
+    /// even if a physical mouse is attached to the Display Hub Mac, it never doubles up.
+    public func parkLocalCursorAtCorner() {
         let targetDisplay: CGDirectDisplayID? = lock.withLock { st in
-            guard !st.isVisible else { return nil }
             if let firstKey = st.displayMap.keys.sorted().first {
                 return st.displayMap[firstKey]
             }
@@ -212,45 +325,41 @@ public final class TDRemoteCursorCoordinator: @unchecked Sendable {
         warpCursor(CGPoint(x: bounds.maxX - 1.0, y: bounds.maxY - 1.0))
     }
 
-    /// Zero-hop ~0.05ms cursor update called directly on the network receive queue.
+    /// Coalesced Latest-Cursor-Wins update called directly on the network receive queue.
     public func apply(streamID: UInt16, state: TDCursorStatePayload) {
+        let shouldSchedule: Bool
         if state.visible {
-            let result = lock.withLock { st -> (CGDirectDisplayID?, Bool) in
-                guard let displayID = st.displayMap[streamID] else { return (nil, false) }
-                let becameVisible = !st.isVisible
-                st.activeStreamID = streamID
-                st.isVisible = true
-                return (displayID, becameVisible)
-            }
-            guard let displayID = result.0 else { return }
-            let bounds = boundsForDisplay(displayID)
-            guard bounds.width > 1, bounds.height > 1 else { return }
-
             let clampedX = min(1.0, max(0.0, state.normalizedX))
             let clampedY = min(1.0, max(0.0, state.normalizedY))
-            let tx = min(bounds.maxX - 1.0, bounds.minX + clampedX * bounds.width)
-            let ty = min(bounds.maxY - 1.0, bounds.minY + clampedY * bounds.height)
-            warpCursor(CGPoint(x: tx, y: ty))
-
-            if result.1 {
-                onVisibilityChange(true)
+            shouldSchedule = lock.withLock { st -> Bool in
+                guard st.displayMap[streamID] != nil else { return false }
+                st.activeStreamID = streamID
+                st.isVisible = true
+                st.normalizedX = clampedX
+                st.normalizedY = clampedY
+                if !st.isUpdateScheduled {
+                    st.isUpdateScheduled = true
+                    return true
+                }
+                return false
             }
         } else {
             // Ignore stale hide packets from a previous monitor if cursor already moved to another monitor!
-            let parkDisplay = lock.withLock { st -> CGDirectDisplayID? in
+            shouldSchedule = lock.withLock { st -> Bool in
                 guard st.activeStreamID == streamID || (st.activeStreamID == nil && st.isVisible) else {
-                    return nil
+                    return false
                 }
                 st.activeStreamID = nil
                 st.isVisible = false
-                return st.displayMap[streamID] ?? st.displayMap.values.first
+                if !st.isUpdateScheduled {
+                    st.isUpdateScheduled = true
+                    return true
+                }
+                return false
             }
-            guard let displayID = parkDisplay else { return }
-            let bounds = boundsForDisplay(displayID)
-            if bounds.width > 1, bounds.height > 1 {
-                warpCursor(CGPoint(x: bounds.maxX - 1.0, y: bounds.maxY - 1.0))
-            }
-            onVisibilityChange(false)
+        }
+        if shouldSchedule {
+            onCursorUpdate()
         }
     }
 }

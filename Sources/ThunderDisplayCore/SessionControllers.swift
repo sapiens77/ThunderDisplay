@@ -751,18 +751,20 @@ public final class TDClientController {
         self.launchAtLogin = TDLoginItemManager.isEnabled
         self.audioPlayer.setEnabled(preferences.clientAudioPlaybackEnabled)
 
-        self.cursorCoordinator = TDRemoteCursorCoordinator { [weak self] _ in
+        self.cursorCoordinator = TDRemoteCursorCoordinator(onCursorUpdate: { [weak self] in
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                // Re-read atomic visibility on MainActor so stale async transitions can never hide an active cursor.
-                let isNowVisible = self.cursorCoordinator.isVisible
-                let hideLocal = !isNowVisible && self.fullscreenOverlayMode && self.overlaysVisible
-                for win in self.renderWindows.values {
-                    win.setCursorHidden(hideLocal)
+                let snap = self.cursorCoordinator.takeLatestSnapshot()
+                for (sid, win) in self.renderWindows {
+                    let showOnThisWindow = snap.isVisible && snap.activeStreamID == sid
+                    win.updateRemoteCursor(
+                        visible: showOnThisWindow,
+                        normalizedX: snap.normalizedX,
+                        normalizedY: snap.normalizedY
+                    )
                 }
-                TDDisplayRenderWindow.applyGlobalCursorVisibility(!hideLocal)
             }
-        }
+        })
 
         rescanPhysicalMonitors()
         startBonjourDiscovery()
@@ -1008,7 +1010,7 @@ public final class TDClientController {
         }
         cursorCoordinator.updateDisplayMap(displayMap)
         if fullscreenOverlayMode && overlaysVisible {
-            cursorCoordinator.parkAtCornerIfHidden()
+            cursorCoordinator.parkLocalCursorAtCorner()
             TDDisplayRenderWindow.applyGlobalCursorVisibility(false)
         }
 

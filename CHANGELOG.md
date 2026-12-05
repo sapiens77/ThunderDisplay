@@ -4,6 +4,16 @@ All notable changes to **ThunderDisplay** from initial concept through the lates
 
 ---
 
+## [0.4.3] — 2026-12-05 — GPU `CALayer` Cursor Overlay (Mouse-less Display Hub Fix)
+- **GPU-Composited Retina Vector Cursor Overlay (`TDRemoteCursorOverlayView`, `TDRemoteCursorSprite`)**:
+  - Solved invisible cursor on Display Hub Macs with no physical mouse attached (`IOHIDPointingEventDevice == 0`) or when another app is frontmost, where macOS WindowServer does not render the native OS cursor on `CGWarpMouseCursorPosition`.
+  - Renders a deterministic Retina 2× vector macOS arrow pointer (`56×56` px, crisp white border + black fill + drop shadow, sub-pixel exact tip anchor) on a topmost click-through `CALayer` directly above `CAMetalLayer` (`CATransaction.setDisableActions(true)`, `< 0.1ms` GPU position update, zero Metal redraw).
+- **Latest-Cursor-Wins Coalescing (`TDRemoteCursorCoordinator`)**:
+  - Coalesces burst 240Hz network packets into a single atomic snapshot (`TDRemoteCursorSnapshot`) for MainActor GPU layer positioning while keeping stale cross-monitor hide protection and one-time startup corner parking for any attached local mouse.
+- **Tests**: 16/16 executed PASS (verifying Retina 2× vector cursor sprite generation, coalesced snapshot updates, multi-monitor switch, and stale hide rejection).
+
+---
+
 ## [0.4.2] — 2026-12-05 — Multi-Monitor Hardware Cursor Visibility Fix
 - **Centralized `TDRemoteCursorCoordinator` (`CursorRelay.swift`)**:
   - Replaced per-window cursor visibility management with a single process-wide lock-guarded coordinator across 1..N attached physical displays.

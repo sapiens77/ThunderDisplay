@@ -8,7 +8,7 @@ import os
 final class ThunderDisplayCoreTests: XCTestCase {
 
     func testVersionMetadata() {
-        XCTAssertEqual(ThunderDisplayVersion.current, "0.4.2")
+        XCTAssertEqual(ThunderDisplayVersion.current, "0.4.3")
         XCTAssertEqual(ThunderDisplayVersion.protocolVersion, 1)
         XCTAssertEqual(ThunderDisplayVersion.bonjourServiceType, "_thunderdisplay._tcp")
         // Verify odd encoder dimensions are normalized to even for NV12/HEVC compatibility.
@@ -698,8 +698,16 @@ final class ThunderDisplayCoreTests: XCTestCase {
     }
 
     func testRemoteCursorCoordinatorMultiMonitorAndStaleHideSafety() {
+        // Verify deterministic Retina 2x vector cursor sprite generation (works even on headless/mouse-less Macs)
+        let arrowImage = TDRemoteCursorSprite.makeArrowCursorImage(scale: 2.0)
+        XCTAssertNotNil(arrowImage, "Retina vector arrow cursor CGImage must always render")
+        XCTAssertEqual(arrowImage?.width, 56)
+        XCTAssertEqual(arrowImage?.height, 56)
+        XCTAssertEqual(TDRemoteCursorSprite.layerAnchorPoint.x, 4.0 / 28.0, accuracy: 0.0001)
+        XCTAssertEqual(TDRemoteCursorSprite.layerAnchorPoint.y, 24.0 / 28.0, accuracy: 0.0001)
+
         let warpedPoints = OSAllocatedUnfairLock(initialState: [CGPoint]())
-        let visibilityEvents = OSAllocatedUnfairLock(initialState: [Bool]())
+        let updateTriggerCount = OSAllocatedUnfairLock(initialState: 0)
 
         let boundsMap: [CGDirectDisplayID: CGRect] = [
             101: CGRect(x: 0, y: 0, width: 1920, height: 1080),
@@ -713,51 +721,53 @@ final class ThunderDisplayCoreTests: XCTestCase {
             boundsForDisplay: { dispID in
                 boundsMap[dispID] ?? .zero
             },
-            onVisibilityChange: { visible in
-                visibilityEvents.withLock { $0.append(visible) }
+            onCursorUpdate: {
+                updateTriggerCount.withLock { $0 += 1 }
             }
         )
         coordinator.updateDisplayMap([0: 101, 1: 102])
 
-        // 1. Enter monitor #1 (stream 0) at center
+        // 0. Startup park places local OS cursor at primary Display Hub corner once
+        coordinator.parkLocalCursorAtCorner()
+        let pPark = warpedPoints.withLock { $0.last! }
+        XCTAssertEqual(pPark.x, 1919.0, accuracy: 0.01)
+        XCTAssertEqual(pPark.y, 1079.0, accuracy: 0.01)
+
+        // 1. Burst updates coalesce into 1 MainActor trigger (Latest-Cursor-Wins)
+        coordinator.apply(streamID: 0, state: TDCursorStatePayload(visible: true, normalizedX: 0.2, normalizedY: 0.3))
         coordinator.apply(streamID: 0, state: TDCursorStatePayload(visible: true, normalizedX: 0.5, normalizedY: 0.5))
-        XCTAssertTrue(coordinator.isVisible)
-        XCTAssertEqual(coordinator.activeStreamID, 0)
-        XCTAssertEqual(visibilityEvents.withLock { $0 }, [true])
-        let p1 = warpedPoints.withLock { $0.last! }
-        XCTAssertEqual(p1.x, 960.0, accuracy: 0.5)
-        XCTAssertEqual(p1.y, 540.0, accuracy: 0.5)
+        XCTAssertEqual(updateTriggerCount.withLock { $0 }, 1)
+        let snap1 = coordinator.takeLatestSnapshot()
+        XCTAssertTrue(snap1.isVisible)
+        XCTAssertEqual(snap1.activeStreamID, 0)
+        XCTAssertEqual(snap1.normalizedX, 0.5, accuracy: 0.001)
+        XCTAssertEqual(snap1.normalizedY, 0.5, accuracy: 0.001)
 
-        // 2. Move directly to monitor #2 (stream 1) — must NOT emit false visibility flicker
-        coordinator.apply(streamID: 1, state: TDCursorStatePayload(visible: true, normalizedX: 0.25, normalizedY: 0.5))
-        XCTAssertTrue(coordinator.isVisible)
-        XCTAssertEqual(coordinator.activeStreamID, 1)
-        XCTAssertEqual(visibilityEvents.withLock { $0 }, [true])
-        let p2 = warpedPoints.withLock { $0.last! }
-        XCTAssertEqual(p2.x, -1200.0, accuracy: 0.5)
-        XCTAssertEqual(p2.y, 533.0, accuracy: 0.5)
+        // 2. Move directly to monitor #2 (stream 1)
+        coordinator.apply(streamID: 1, state: TDCursorStatePayload(visible: true, normalizedX: 0.25, normalizedY: 0.75))
+        XCTAssertEqual(updateTriggerCount.withLock { $0 }, 2)
+        let snap2 = coordinator.takeLatestSnapshot()
+        XCTAssertTrue(snap2.isVisible)
+        XCTAssertEqual(snap2.activeStreamID, 1)
+        XCTAssertEqual(snap2.normalizedX, 0.25, accuracy: 0.001)
+        XCTAssertEqual(snap2.normalizedY, 0.75, accuracy: 0.001)
 
-        // 3. Stale hide packet for old monitor #1 must be ignored completely (no corner warp, stays visible!)
-        let countBeforeStale = warpedPoints.withLock { $0.count }
+        // 3. Stale hide packet for old monitor #1 must be ignored completely!
         coordinator.apply(streamID: 0, state: TDCursorStatePayload(visible: false, normalizedX: 1.0, normalizedY: 1.0))
         XCTAssertTrue(coordinator.isVisible)
         XCTAssertEqual(coordinator.activeStreamID, 1)
-        XCTAssertEqual(warpedPoints.withLock { $0.count }, countBeforeStale)
-        XCTAssertEqual(visibilityEvents.withLock { $0 }, [true])
+        XCTAssertEqual(updateTriggerCount.withLock { $0 }, 2)
 
-        // 4. Out-of-bounds clamping stays strictly inside monitor #2
+        // 4. Out-of-bounds clamping stays strictly inside [0, 1]
         coordinator.apply(streamID: 1, state: TDCursorStatePayload(visible: true, normalizedX: 1.5, normalizedY: -0.3))
-        let pClamped = warpedPoints.withLock { $0.last! }
-        XCTAssertEqual(pClamped.x, -1.0, accuracy: 0.01)
-        XCTAssertEqual(pClamped.y, 0.0, accuracy: 0.01)
+        let snapClamped = coordinator.takeLatestSnapshot()
+        XCTAssertEqual(snapClamped.normalizedX, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(snapClamped.normalizedY, 0.0, accuracy: 0.0001)
 
-        // 5. Leave monitor #2 back to Host Mac -> parks at corner and fires hidden transition
+        // 5. Leave monitor #2 back to Host Mac -> hides GPU cursor overlay
         coordinator.apply(streamID: 1, state: TDCursorStatePayload(visible: false, normalizedX: 1.0, normalizedY: 1.0))
-        XCTAssertFalse(coordinator.isVisible)
-        XCTAssertNil(coordinator.activeStreamID)
-        XCTAssertEqual(visibilityEvents.withLock { $0 }, [true, false])
-        let pPark = warpedPoints.withLock { $0.last! }
-        XCTAssertEqual(pPark.x, -1.0, accuracy: 0.01)
-        XCTAssertEqual(pPark.y, 1065.0, accuracy: 0.01)
+        let snapHidden = coordinator.takeLatestSnapshot()
+        XCTAssertFalse(snapHidden.isVisible)
+        XCTAssertNil(snapHidden.activeStreamID)
     }
 }

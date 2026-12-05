@@ -37,6 +37,16 @@ public final class TDHostController {
     public var qualityProfile: TDQualityProfile {
         didSet { prefs.hostQualityProfile = qualityProfile }
     }
+    public var colorSpace: TDColorSpace {
+        didSet { prefs.hostColorSpace = colorSpace }
+    }
+    public var audioStreamingEnabled: Bool {
+        didSet { prefs.hostAudioStreamingEnabled = audioStreamingEnabled }
+    }
+    public var autoStartOnLaunch: Bool {
+        didSet { prefs.hostAutoStartOnLaunch = autoStartOnLaunch }
+    }
+    public var launchAtLogin: Bool = false
 
     public var statusMessage: String = "대기 중"
     public var connectedClientName: String? = nil
@@ -64,7 +74,22 @@ public final class TDHostController {
         self.bitrateMbps = preferences.hostBitrateMbps
         self.targetFPS = preferences.hostTargetFPS
         self.qualityProfile = preferences.hostQualityProfile
+        self.colorSpace = preferences.hostColorSpace
+        self.audioStreamingEnabled = preferences.hostAudioStreamingEnabled
+        self.autoStartOnLaunch = preferences.hostAutoStartOnLaunch
+        self.launchAtLogin = TDLoginItemManager.isEnabled
         refreshEnvironment()
+    }
+
+    public func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            try TDLoginItemManager.setEnabled(enabled)
+            launchAtLogin = TDLoginItemManager.isEnabled
+            appendLog("로그인 시 자동 실행: \(TDLoginItemManager.statusDescription)")
+        } catch {
+            launchAtLogin = TDLoginItemManager.isEnabled
+            appendLog("[Warning] 로그인 항목 변경 실패: \(error.localizedDescription)")
+        }
     }
 
     public func refreshEnvironment() {
@@ -344,14 +369,14 @@ public final class TDHostController {
         let controlConn = activeControlConnection
         let channelLock = videoChannelLock
 
-        for spec in monitors {
+        for (index, spec) in monitors.enumerated() {
             do {
-                let vDisp = try virtualDisplayManager.createOrReplaceDisplay(for: spec) { [weak self] terminatedID in
+                let vDisp = try virtualDisplayManager.createOrReplaceDisplay(for: spec, colorSpace: colorSpace) { [weak self] terminatedID in
                     Task { @MainActor in
                         self?.appendLog("가상 모니터 #\(terminatedID + 1) 종료됨.")
                     }
                 }
-                appendLog("가상 모니터 생성: #\(spec.streamID + 1) \(spec.name) [\(spec.summaryLabel)] (ID=\(vDisp.displayID))")
+                appendLog("가상 모니터 생성: #\(spec.streamID + 1) \(spec.name) [\(spec.summaryLabel), \(colorSpace.shortTag)] (ID=\(vDisp.displayID))")
 
                 let encConfig = TDEncoderConfig(
                     streamID: spec.streamID,
@@ -359,14 +384,17 @@ public final class TDHostController {
                     height: Int32(spec.pixelHeight),
                     fps: targetFPS,
                     bitrateMbps: bitrateMbps,
-                    qualityProfile: qualityProfile
+                    qualityProfile: qualityProfile,
+                    colorSpace: colorSpace
                 )
 
                 let sid = spec.streamID
+                let shouldCaptureAudio = audioStreamingEnabled && index == 0
                 let pipeline = TDScreenCapturePipeline(
                     streamID: sid,
                     displayID: vDisp.displayID,
                     encoderConfig: encConfig,
+                    captureAudio: shouldCaptureAudio,
                     onPackets: { packets in
                         // Route through dedicated per-display TCP socket if bound, else control socket.
                         let targetConn = channelLock.withLock { $0[sid] } ?? controlConn
@@ -374,6 +402,9 @@ public final class TDHostController {
                         for pkt in packets {
                             targetConn.send(pkt)
                         }
+                    },
+                    onAudioPacket: { audioPkt in
+                        controlConn?.send(audioPkt)
                     },
                     onError: { [weak self] errMsg in
                         Task { @MainActor in
@@ -390,7 +421,7 @@ public final class TDHostController {
                     name: spec.name,
                     virtualDisplayID: vDisp.displayID,
                     resolutionText: spec.summaryLabel,
-                    profileTag: qualityProfile.shortTag,
+                    profileTag: "\(qualityProfile.shortTag) · \(colorSpace.shortTag)",
                     dedicatedChannelBound: isDedicated,
                     fps: 0,
                     mbps: 0,
@@ -408,7 +439,8 @@ public final class TDHostController {
                 if let pkt = try? startedMsg.toPacket() {
                     activeControlConnection?.send(pkt)
                 }
-                appendLog("스트림 #\(sid + 1) 전송 시작 (\(qualityProfile.shortTag) \(bitrateMbps)Mbps @\(targetFPS)fps)")
+                let audioNote = shouldCaptureAudio ? " + 오디오 48kHz" : ""
+                appendLog("스트림 #\(sid + 1) 전송 시작 (\(qualityProfile.shortTag) \(colorSpace.shortTag) \(bitrateMbps)Mbps @\(targetFPS)fps\(audioNote))")
             } catch {
                 appendLog("[Error] 모니터 #\(spec.streamID + 1) 시작 실패: \(error.localizedDescription)")
                 let stoppedMsg = TDControlMessage.streamStopped(streamID: spec.streamID, reason: error.localizedDescription)
@@ -616,6 +648,16 @@ public final class TDClientController {
             }
         }
     }
+    public var audioPlaybackEnabled: Bool {
+        didSet {
+            prefs.clientAudioPlaybackEnabled = audioPlaybackEnabled
+            audioPlayer.setEnabled(audioPlaybackEnabled)
+        }
+    }
+    public var autoConnectOnLaunch: Bool {
+        didSet { prefs.clientAutoConnectOnLaunch = autoConnectOnLaunch }
+    }
+    public var launchAtLogin: Bool = false
     public var overlaysVisible: Bool = true
 
     public var connectionState: TDConnectionState = .idle
@@ -632,6 +674,7 @@ public final class TDClientController {
     private var videoConnections: [UInt16: TDConnection] = [:]
     private var renderWindows: [UInt16: TDDisplayRenderWindow] = [:]
     private let fastVideoDispatchLock = OSAllocatedUnfairLock(initialState: FastVideoState())
+    private let audioPlayer = TDAudioPlayer()
     private let sleepPreventer = TDDisplaySleepPreventer()
     private var statsTimer: Timer?
     private var reconnectTask: Task<Void, Never>?
@@ -659,11 +702,26 @@ public final class TDClientController {
         self.fullscreenOverlayMode = preferences.clientFullscreenOverlay
         self.autoReconnectEnabled = preferences.clientAutoReconnect
         self.showMiniHUD = preferences.clientShowMiniHUD
+        self.audioPlaybackEnabled = preferences.clientAudioPlaybackEnabled
+        self.autoConnectOnLaunch = preferences.clientAutoConnectOnLaunch
+        self.launchAtLogin = TDLoginItemManager.isEnabled
+        self.audioPlayer.setEnabled(preferences.clientAudioPlaybackEnabled)
 
         rescanPhysicalMonitors()
         startBonjourDiscovery()
         installHotkeys()
         installSystemObservers()
+    }
+
+    public func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            try TDLoginItemManager.setEnabled(enabled)
+            launchAtLogin = TDLoginItemManager.isEnabled
+            appendLog("로그인 시 자동 실행: \(TDLoginItemManager.statusDescription)")
+        } catch {
+            launchAtLogin = TDLoginItemManager.isEnabled
+            appendLog("[Warning] 로그인 항목 변경 실패: \(error.localizedDescription)")
+        }
     }
 
     public func rescanPhysicalMonitors() {
@@ -789,6 +847,7 @@ public final class TDClientController {
         }
 
         let videoLock = fastVideoDispatchLock
+        let audio = audioPlayer
         conn.onPacket = { [weak self] packet in
             switch packet.header.type {
             case .videoFormat:
@@ -801,6 +860,8 @@ public final class TDClientController {
                     return st.windows[sid]
                 }
                 win?.enqueueVideoFrame(packet)
+            case .audioFrame:
+                audio.enqueueAudioPacket(packet)
             default:
                 Task { @MainActor in
                     self?.handleControlOrPingPacket(packet)
@@ -953,6 +1014,7 @@ public final class TDClientController {
         controlConnection?.cancel()
         controlConnection = nil
         teardownRenderWindowsAndVideoChannels()
+        audioPlayer.stop()
         sleepPreventer.end()
         statsTimer?.invalidate()
         statsTimer = nil

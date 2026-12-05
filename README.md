@@ -7,7 +7,7 @@
 ![Platform](https://img.shields.io/badge/platform-macOS%2015%2B%20(Apple%20Silicon)-black?logo=apple)
 ![Swift](https://img.shields.io/badge/Swift-6.0-orange?logo=swift)
 ![License](https://img.shields.io/badge/license-MIT-blue)
-![Version](https://img.shields.io/badge/version-0.2.2-brightgreen)
+![Version](https://img.shields.io/badge/version-0.3.0-brightgreen)
 
 ---
 
@@ -34,6 +34,10 @@ Apple Silicon Mac minis (M4 / M4 Pro) are limited to **3 physical external displ
 - **Zero-Copy `IOSurface` Rendering (~1ms Decode)**: Replaces `AVSampleBufferDisplayLayer` playback buffering with direct `VTDecompressionSession` synchronous hardware decoding into an `IOSurface`-backed `CALayer` (Latest-Frame-Wins Mailbox).
 - **Hot-Plug & Auto-Reconnect**: Plugging a new monitor into the Display Hub Mac automatically expands the Host Mac's desktop within 1 second. Survives sleep/wake and cable reconnects.
 - **Clean Dual-Mode App (`~1.6 MB`)**: Single native Swift app runs as both **Host Mac (Sender)** and **Display Hub (Receiver)**, with local cursor hiding on the Display Hub and a toggleable mini stats HUD.
+- **Display P3 Wide Color Gamut**: Native Display P3 primaries for virtual displays, capture, VideoToolbox colorimetry, and rendering window.
+- **Lossless System Audio Streaming (48kHz Stereo PCM)**: Optional ultra-low-latency system audio forwarding from Host Mac to Display Hub Mac speakers via `ScreenCaptureKit` + `AVAudioEngine`.
+- **Portrait / Pivot Monitor Support**: Automatically detects rotated vertical monitors (`CGDisplayRotation`) and aligns physical dimensions 1:1.
+- **Launch at Login (`SMAppService`) & Auto-Connect**: Power on both Macs and get your full multi-monitor desktop automatically without touching a thing.
 
 ---
 
@@ -111,7 +115,8 @@ open -n ThunderDisplay.app --args --mode client --host 10.99.40.1 --port 59100 -
 
 ## Roadmap
 - [x] `v0.2.x`: `CGVirtualDisplay` 1:N hub, `HEVC 4:4:4` & `10-bit 4:4:4`, dedicated TCP streams, hot-plug, auto-reconnect, local cursor hiding, mini HUD
-- [ ] `v0.3.0`: Launch at Login (`SMAppService`), Display P3 wide color gamut, optional System Audio streaming (`ScreenCaptureKit` → `AVAudioEngine`), portrait/pivot display rotation sync
+- [x] `v0.3.0`: Launch at Login (`SMAppService`), Display P3 wide color gamut, optional System Audio streaming (`ScreenCaptureKit` → `AVAudioEngine`), portrait/pivot display rotation sync
+- [ ] `v0.4.0`: Optional mouse/keyboard back-channel from Display Hub Mac, HDR10/EDR passthrough, Homebrew Cask & `.dmg` installer
 
 ---
 

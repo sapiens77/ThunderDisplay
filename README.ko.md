@@ -29,6 +29,10 @@ Apple Silicon 맥미니(M4 / M4 Pro)는 하드웨어 물리 외장 모니터가 
 - **Zero-Copy `IOSurface` 렌더링 (`~1ms` 디코딩)**: `VTDecompressionSession` 동기 하드웨어 디코딩 + Latest-Frame-Wins Mailbox로 버벅임과 재생 버퍼 지연을 원천 제거했습니다.
 - **모니터 핫플러그 자동 감지 & 자동 재연결**: Display Hub Mac에 모니터 케이블을 새로 꽂으면 1초 만에 Host Mac 화면이 자동 확장됩니다.
 - **로컬 커서 자동 숨김 & 미니 HUD**: 전체화면 오버레이 시 Display Hub 쪽 OS 커서를 자동으로 숨겨 이중 커서를 방지합니다.
+- **Display P3 광색역**: 가상 디스플레이 원색 좌표·캡처·인코딩·출력 창 전체에 Display P3 광색역을 네이티브 적용합니다.
+- **시스템 오디오 동시 전송 (48kHz Stereo PCM)**: 선택 토글로 Host Mac의 시스템 사운드를 Display Hub Mac 스피커로 초저지연 전송합니다.
+- **세로 피벗 모니터 자동 대응**: 세로로 회전된 코딩 모니터(`90°`/`270°`)를 자동 감지해 물리 크기·비율을 1:1로 맞춥니다.
+- **로그인 시 자동 실행 (`SMAppService`) & 자동 연결**: 양쪽 Mac 전원만 켜면 손 안 대고 자동으로 멀티 모니터를 복원합니다.
 
 ---
 

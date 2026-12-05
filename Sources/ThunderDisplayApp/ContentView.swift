@@ -133,14 +133,21 @@ private struct HostDashboardView: View {
                                     Text(profile.displayName).tag(profile)
                                 }
                             }
-                            .frame(maxWidth: 360)
+                            .frame(maxWidth: 310)
+
+                            Picker("색공간", selection: $controller.colorSpace) {
+                                ForEach(TDColorSpace.allCases) { cs in
+                                    Text(cs.displayName).tag(cs)
+                                }
+                            }
+                            .frame(maxWidth: 190)
 
                             Picker("FPS", selection: $controller.targetFPS) {
                                 Text("60 fps").tag(60)
                                 Text("90 fps").tag(90)
                                 Text("120 fps").tag(120)
                             }
-                            .frame(width: 115)
+                            .frame(width: 105)
 
                             Spacer()
 
@@ -158,13 +165,22 @@ private struct HostDashboardView: View {
                                 get: { Double(controller.bitrateMbps) },
                                 set: { controller.bitrateMbps = Int($0) }
                             ), in: 20...350, step: 10)
-                            .frame(width: 240)
+                            .frame(width: 220)
                             Text("\(controller.bitrateMbps) Mbps")
                                 .font(.body.monospacedDigit().bold())
                                 .frame(width: 78, alignment: .trailing)
-                            Text("(TB4 직결 150~250 Mbps 권장 · Wi-Fi 25~40 Mbps)")
+                            Text("(TB4 150~250 Mbps 권장 · Wi-Fi 25~40 Mbps)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                        }
+
+                        HStack(spacing: 18) {
+                            Toggle("🔊 시스템 오디오 동시 전송 (48kHz PCM)", isOn: $controller.audioStreamingEnabled)
+                            Toggle("앱 실행 시 Host 자동 시작", isOn: $controller.autoStartOnLaunch)
+                            Toggle("로그인 시 자동 실행", isOn: Binding(
+                                get: { controller.launchAtLogin },
+                                set: { controller.setLaunchAtLogin($0) }
+                            ))
                         }
                     }
                 }
@@ -318,6 +334,7 @@ private struct ClientDashboardView: View {
                         Toggle("전체화면 오버레이", isOn: $controller.fullscreenOverlayMode)
                         Toggle("자동 재연결", isOn: $controller.autoReconnectEnabled)
                         Toggle("미니 상태 HUD", isOn: $controller.showMiniHUD)
+                        Toggle("🔊 Host 오디오 재생", isOn: $controller.audioPlaybackEnabled)
 
                         Spacer()
 
@@ -327,6 +344,15 @@ private struct ClientDashboardView: View {
                             }
                             .buttonStyle(.bordered)
                         }
+                    }
+
+                    HStack(spacing: 18) {
+                        Toggle("앱 실행 시 자동 연결", isOn: $controller.autoConnectOnLaunch)
+                        Toggle("로그인 시 자동 실행", isOn: Binding(
+                            get: { controller.launchAtLogin },
+                            set: { controller.setLaunchAtLogin($0) }
+                        ))
+                        Spacer()
                     }
 
                     HStack {

@@ -15,6 +15,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) uint32_t logicalHeight;
 @property (nonatomic, assign) double refreshRate;
 @property (nonatomic, assign) BOOL hiDPI;
+@property (nonatomic, assign) BOOL useDisplayP3;
 @property (nonatomic, assign) CGSize sizeInMillimeters;
 @end
 

@@ -36,6 +36,7 @@ public enum TDPhysicalDisplayScanner {
             let mmSize = CGDisplayScreenSize(displayID)
             let mmW = mmSize.width > 50 ? Double(mmSize.width) : 597.0
             let mmH = mmSize.height > 50 ? Double(mmSize.height) : 336.0
+            let rotation = Int(CGDisplayRotation(displayID).rounded()) % 360
 
             specs.append(
                 TDMonitorSpec(
@@ -50,7 +51,8 @@ public enum TDPhysicalDisplayScanner {
                     refreshRate: refreshRate,
                     enabled: true,
                     sizeMillimetersWidth: mmW,
-                    sizeMillimetersHeight: mmH
+                    sizeMillimetersHeight: mmH,
+                    rotationDegrees: rotation
                 )
             )
         }
@@ -281,6 +283,7 @@ public final class TDDisplayRenderWindow {
         )
         win.title = title
         win.backgroundColor = .black
+        win.colorSpace = .displayP3
         win.isOpaque = true
         win.hasShadow = !fullscreenOverlay
         win.isReleasedWhenClosed = false

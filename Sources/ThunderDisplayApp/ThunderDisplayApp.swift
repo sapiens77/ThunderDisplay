@@ -128,6 +128,12 @@ struct ThunderDisplayApp: App {
             } else if !clientController.manualHostIP.isEmpty {
                 clientController.connectManual()
             }
+        } else {
+            if selectedMode == .host && hostController.autoStartOnLaunch {
+                hostController.startServer()
+            } else if selectedMode == .client && clientController.autoConnectOnLaunch && !clientController.manualHostIP.isEmpty {
+                clientController.connectManual()
+            }
         }
     }
 }

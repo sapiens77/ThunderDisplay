@@ -45,6 +45,7 @@ public final class TDVirtualDisplayManager {
     @discardableResult
     public func createOrReplaceDisplay(
         for spec: TDMonitorSpec,
+        colorSpace: TDColorSpace = .displayP3,
         onTerminated: (@Sendable (UInt16) -> Void)? = nil
     ) throws -> TDVirtualDisplayInstance {
         guard Self.isSupported else {
@@ -66,10 +67,18 @@ public final class TDVirtualDisplayManager {
         config.logicalHeight = UInt32(max(480, spec.logicalHeight))
         config.refreshRate = spec.refreshRate > 0 ? spec.refreshRate : 60.0
         config.hiDPI = spec.isHiDPI
-        config.sizeInMillimeters = CGSize(
-            width: max(200.0, spec.sizeMillimetersWidth),
-            height: max(120.0, spec.sizeMillimetersHeight)
-        )
+        config.useDisplayP3 = (colorSpace == .displayP3)
+
+        // Ensure physical millimeter dimensions match portrait vs landscape orientation accurately.
+        let rawW = max(150.0, spec.sizeMillimetersWidth)
+        let rawH = max(120.0, spec.sizeMillimetersHeight)
+        if spec.isPortrait && rawW > rawH {
+            config.sizeInMillimeters = CGSize(width: rawH, height: rawW)
+        } else if !spec.isPortrait && rawH > rawW {
+            config.sizeInMillimeters = CGSize(width: rawH, height: rawW)
+        } else {
+            config.sizeInMillimeters = CGSize(width: rawW, height: rawH)
+        }
 
         let streamID = spec.streamID
         let handle: TDVirtualDisplayHandle

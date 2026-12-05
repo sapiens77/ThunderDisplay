@@ -6,6 +6,7 @@ public enum TDPacketType: UInt8, Sendable, Equatable {
     case videoFrame = 3
     case ping = 4
     case pong = 5
+    case audioFrame = 6
 }
 
 public struct TDFrameFlags: OptionSet, Sendable, Equatable {
@@ -153,6 +154,7 @@ public struct TDMonitorSpec: Codable, Sendable, Equatable, Identifiable {
     public var enabled: Bool
     public var sizeMillimetersWidth: Double
     public var sizeMillimetersHeight: Double
+    public var rotationDegrees: Int
 
     public init(
         streamID: UInt16,
@@ -166,7 +168,8 @@ public struct TDMonitorSpec: Codable, Sendable, Equatable, Identifiable {
         refreshRate: Double,
         enabled: Bool = true,
         sizeMillimetersWidth: Double = 597.0,
-        sizeMillimetersHeight: Double = 336.0
+        sizeMillimetersHeight: Double = 336.0,
+        rotationDegrees: Int = 0
     ) {
         self.streamID = streamID
         self.remoteDisplayID = remoteDisplayID
@@ -180,6 +183,11 @@ public struct TDMonitorSpec: Codable, Sendable, Equatable, Identifiable {
         self.enabled = enabled
         self.sizeMillimetersWidth = sizeMillimetersWidth
         self.sizeMillimetersHeight = sizeMillimetersHeight
+        self.rotationDegrees = rotationDegrees
+    }
+
+    public var isPortrait: Bool {
+        pixelHeight > pixelWidth || rotationDegrees == 90 || rotationDegrees == 270
     }
 
     public var isHiDPI: Bool {
@@ -188,10 +196,29 @@ public struct TDMonitorSpec: Codable, Sendable, Equatable, Identifiable {
 
     public var summaryLabel: String {
         let hz = Int(refreshRate.rounded())
+        let orient = isPortrait ? " [세로 \(rotationDegrees > 0 ? "\(rotationDegrees)°" : "Portrait")]" : ""
         if isHiDPI {
-            return "\(logicalWidth)×\(logicalHeight) HiDPI (\(pixelWidth)×\(pixelHeight)) @\(hz)Hz"
+            return "\(logicalWidth)×\(logicalHeight) HiDPI (\(pixelWidth)×\(pixelHeight)) @\(hz)Hz\(orient)"
         }
-        return "\(pixelWidth)×\(pixelHeight) @\(hz)Hz"
+        return "\(pixelWidth)×\(pixelHeight) @\(hz)Hz\(orient)"
+    }
+}
+
+public enum TDColorSpace: String, Codable, Sendable, Equatable, CaseIterable, Identifiable {
+    case displayP3 = "displayP3"
+    case sRGB = "sRGB"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .displayP3: return "Display P3 (광색역 권장)"
+        case .sRGB: return "sRGB (표준)"
+        }
+    }
+
+    public var shortTag: String {
+        self == .displayP3 ? "P3" : "sRGB"
     }
 }
 

@@ -50,6 +50,27 @@ public final class TDUserPreferences: @unchecked Sendable {
         set { defaults.set(newValue.rawValue, forKey: key("hostQualityProfile")) }
     }
 
+    public var hostColorSpace: TDColorSpace {
+        get {
+            guard let raw = defaults.string(forKey: key("hostColorSpace")),
+                  let cs = TDColorSpace(rawValue: raw) else {
+                return .displayP3
+            }
+            return cs
+        }
+        set { defaults.set(newValue.rawValue, forKey: key("hostColorSpace")) }
+    }
+
+    public var hostAudioStreamingEnabled: Bool {
+        get { defaults.object(forKey: key("hostAudioStreamingEnabled")) as? Bool ?? false }
+        set { defaults.set(newValue, forKey: key("hostAudioStreamingEnabled")) }
+    }
+
+    public var hostAutoStartOnLaunch: Bool {
+        get { defaults.object(forKey: key("hostAutoStartOnLaunch")) as? Bool ?? false }
+        set { defaults.set(newValue, forKey: key("hostAutoStartOnLaunch")) }
+    }
+
     // MARK: - Client Preferences
     public var clientHostIP: String {
         get { defaults.string(forKey: key("clientHostIP")) ?? "" }
@@ -77,5 +98,15 @@ public final class TDUserPreferences: @unchecked Sendable {
     public var clientShowMiniHUD: Bool {
         get { defaults.object(forKey: key("clientShowMiniHUD")) as? Bool ?? false }
         set { defaults.set(newValue, forKey: key("clientShowMiniHUD")) }
+    }
+
+    public var clientAudioPlaybackEnabled: Bool {
+        get { defaults.object(forKey: key("clientAudioPlaybackEnabled")) as? Bool ?? false }
+        set { defaults.set(newValue, forKey: key("clientAudioPlaybackEnabled")) }
+    }
+
+    public var clientAutoConnectOnLaunch: Bool {
+        get { defaults.object(forKey: key("clientAutoConnectOnLaunch")) as? Bool ?? false }
+        set { defaults.set(newValue, forKey: key("clientAutoConnectOnLaunch")) }
     }
 }

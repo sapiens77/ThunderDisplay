@@ -39,6 +39,7 @@ let package = Package(
                 .linkedFramework("IOKit"),
                 .linkedFramework("Network"),
                 .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("ServiceManagement"),
                 .linkedFramework("VideoToolbox")
             ]
         ),

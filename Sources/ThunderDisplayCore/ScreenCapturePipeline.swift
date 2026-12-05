@@ -25,11 +25,14 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
     public let streamID: UInt16
     public let displayID: CGDirectDisplayID
     public let encoderConfig: TDEncoderConfig
+    public let captureAudio: Bool
 
     private let sampleQueue: DispatchQueue
+    private let audioQueue: DispatchQueue
     private var stream: SCStream?
     private var encoder: TDVideoEncoder?
     private let onPackets: @Sendable ([TDPacket]) -> Void
+    private let onAudioPacket: (@Sendable (TDPacket) -> Void)?
     private let onError: @Sendable (String) -> Void
     private let statsLock = OSAllocatedUnfairLock(initialState: Stats())
 
@@ -42,16 +45,24 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
         streamID: UInt16,
         displayID: CGDirectDisplayID,
         encoderConfig: TDEncoderConfig,
+        captureAudio: Bool = false,
         onPackets: @escaping @Sendable ([TDPacket]) -> Void,
+        onAudioPacket: (@Sendable (TDPacket) -> Void)? = nil,
         onError: @escaping @Sendable (String) -> Void
     ) {
         self.streamID = streamID
         self.displayID = displayID
         self.encoderConfig = encoderConfig
+        self.captureAudio = captureAudio
         self.onPackets = onPackets
+        self.onAudioPacket = onAudioPacket
         self.onError = onError
         self.sampleQueue = DispatchQueue(
             label: "com.thunderdisplay.capture.stream.\(streamID)",
+            qos: .userInteractive
+        )
+        self.audioQueue = DispatchQueue(
+            label: "com.thunderdisplay.capture.audio.\(streamID)",
             qos: .userInteractive
         )
         super.init()
@@ -91,14 +102,22 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
         streamConfig.height = Int(encoderConfig.height)
         streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(encoderConfig.fps))
         streamConfig.pixelFormat = encoderConfig.capturePixelFormat
-        streamConfig.colorSpaceName = CGColorSpace.sRGB
+        streamConfig.colorSpaceName = (encoderConfig.colorSpace == .displayP3) ? CGColorSpace.displayP3 : CGColorSpace.sRGB
         streamConfig.scalesToFit = false
         streamConfig.showsCursor = true
-        streamConfig.capturesAudio = false
+        streamConfig.capturesAudio = captureAudio
+        if captureAudio {
+            streamConfig.sampleRate = 48_000
+            streamConfig.channelCount = 2
+            streamConfig.excludesCurrentProcessAudio = true
+        }
         streamConfig.queueDepth = 5
 
         let scStream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
         try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
+        if captureAudio {
+            try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+        }
         try await scStream.startCapture()
         self.stream = scStream
     }
@@ -121,7 +140,21 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
     }
 
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, sampleBuffer.isValid else { return }
+        guard sampleBuffer.isValid else { return }
+
+        if type == .audio {
+            if let audioPayload = TDAudioPacketPayload.from(sampleBuffer: sampleBuffer) {
+                let pkt = TDPacket(
+                    type: .audioFrame,
+                    streamID: streamID,
+                    payload: audioPayload.serialize()
+                )
+                onAudioPacket?(pkt)
+            }
+            return
+        }
+
+        guard type == .screen else { return }
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let statusRaw = attachments.first?[.status] as? Int,
               let frameStatus = SCFrameStatus(rawValue: statusRaw),

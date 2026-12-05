@@ -53,6 +53,7 @@ static NSString * const TDVirtualDisplayErrorDomain = @"com.thunderdisplay.virtu
         _logicalHeight = 1080;
         _refreshRate = 60.0;
         _hiDPI = NO;
+        _useDisplayP3 = YES;
         _sizeInMillimeters = CGSizeMake(597.0, 336.0); // ~27" 16:9 default
     }
     return self;
@@ -120,11 +121,18 @@ static NSString * const TDVirtualDisplayErrorDomain = @"com.thunderdisplay.virtu
     descriptor.maxPixelsHigh = config.pixelHeight;
     descriptor.sizeInMillimeters = config.sizeInMillimeters;
 
-    // Standard sRGB / Rec.709 chromaticity coordinates
-    descriptor.redPrimary = CGPointMake(0.6400, 0.3300);
-    descriptor.greenPrimary = CGPointMake(0.3000, 0.6000);
-    descriptor.bluePrimary = CGPointMake(0.1500, 0.0600);
-    descriptor.whitePoint = CGPointMake(0.3127, 0.3290);
+    // Display P3 (D65) or sRGB / Rec.709 chromaticity coordinates
+    if (config.useDisplayP3) {
+        descriptor.redPrimary = CGPointMake(0.6800, 0.3200);
+        descriptor.greenPrimary = CGPointMake(0.2650, 0.6900);
+        descriptor.bluePrimary = CGPointMake(0.1500, 0.0600);
+        descriptor.whitePoint = CGPointMake(0.3127, 0.3290);
+    } else {
+        descriptor.redPrimary = CGPointMake(0.6400, 0.3300);
+        descriptor.greenPrimary = CGPointMake(0.3000, 0.6000);
+        descriptor.bluePrimary = CGPointMake(0.1500, 0.0600);
+        descriptor.whitePoint = CGPointMake(0.3127, 0.3290);
+    }
     descriptor.queue = _displayQueue;
 
     __weak typeof(self) weakSelf = self;

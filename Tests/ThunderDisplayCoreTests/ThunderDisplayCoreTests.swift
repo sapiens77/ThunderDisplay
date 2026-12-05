@@ -8,14 +8,69 @@ import os
 final class ThunderDisplayCoreTests: XCTestCase {
 
     func testVersionMetadata() {
-        XCTAssertEqual(ThunderDisplayVersion.current, "0.2.2")
+        XCTAssertEqual(ThunderDisplayVersion.current, "0.3.0")
         XCTAssertEqual(ThunderDisplayVersion.protocolVersion, 1)
         XCTAssertEqual(ThunderDisplayVersion.bonjourServiceType, "_thunderdisplay._tcp")
         // Verify odd encoder dimensions are normalized to even for NV12/HEVC compatibility.
-        let cfg = TDEncoderConfig(streamID: 0, width: 1601, height: 1067, qualityProfile: .crisp444)
+        let cfg = TDEncoderConfig(streamID: 0, width: 1601, height: 1067, qualityProfile: .crisp444, colorSpace: .displayP3)
         XCTAssertEqual(cfg.width, 1600)
         XCTAssertEqual(cfg.height, 1066)
         XCTAssertEqual(cfg.capturePixelFormat, kCVPixelFormatType_32BGRA)
+        XCTAssertEqual(cfg.colorSpace, .displayP3)
+    }
+
+    func testAudioPacketPayloadRoundTripAndPCMBuffer() throws {
+        // Synthesize 480 stereo frames (10ms @ 48kHz) of 16-bit PCM sine wave
+        let frameCount = 480
+        var samples = [Int16](repeating: 0, count: frameCount * 2)
+        for i in 0..<frameCount {
+            let v = Int16(sin(Double(i) * 0.1) * 16000.0)
+            samples[i * 2] = v
+            samples[i * 2 + 1] = -v
+        }
+        let pcmData = samples.withUnsafeBytes { Data($0) }
+        let payload = TDAudioPacketPayload(
+            sampleRate: 48_000,
+            channels: 2,
+            bitsPerSample: 16,
+            frameCount: UInt16(frameCount),
+            pcmData: pcmData
+        )
+
+        let wire = payload.serialize()
+        let decoded = try TDAudioPacketPayload.deserialize(from: wire)
+        XCTAssertEqual(decoded, payload)
+
+        let pcmBuf = try XCTUnwrap(decoded.toPCMBuffer())
+        XCTAssertEqual(Int(pcmBuf.frameLength), frameCount)
+        XCTAssertEqual(pcmBuf.format.channelCount, 2)
+        XCTAssertEqual(pcmBuf.format.sampleRate, 48_000)
+
+        let packet = TDPacket(type: .audioFrame, streamID: 0, payload: wire)
+        let headerRoundTrip = try TDFrameHeader.deserialize(from: packet.header.serialize())
+        XCTAssertEqual(headerRoundTrip.type, .audioFrame)
+    }
+
+    func testPortraitMonitorRotationMetadata() throws {
+        let portrait = TDMonitorSpec(
+            streamID: 1,
+            remoteDisplayID: 202,
+            name: "Portrait Coding Monitor",
+            pixelWidth: 1080,
+            pixelHeight: 1920,
+            logicalWidth: 1080,
+            logicalHeight: 1920,
+            scaleFactor: 1.0,
+            refreshRate: 60.0,
+            sizeMillimetersWidth: 527.0,
+            sizeMillimetersHeight: 296.0,
+            rotationDegrees: 90
+        )
+        XCTAssertTrue(portrait.isPortrait)
+        XCTAssertTrue(portrait.summaryLabel.contains("90°"))
+        let pkt = try TDControlMessage.monitorInventory(monitors: [portrait]).toPacket()
+        let decoded = try TDControlMessage.from(packet: pkt)
+        XCTAssertEqual(decoded, .monitorInventory(monitors: [portrait]))
     }
 
     func testDedicatedVideoStreamBindingControlMessage() throws {
@@ -36,15 +91,25 @@ final class ThunderDisplayCoreTests: XCTestCase {
         XCTAssertTrue(prefs.clientAutoReconnect)
 
         prefs.hostQualityProfile = .studio44410
+        prefs.hostColorSpace = .sRGB
+        prefs.hostAudioStreamingEnabled = true
+        prefs.hostAutoStartOnLaunch = true
         prefs.hostBitrateMbps = 220
         prefs.clientHostIP = "10.99.40.1"
         prefs.clientShowMiniHUD = true
+        prefs.clientAudioPlaybackEnabled = true
+        prefs.clientAutoConnectOnLaunch = true
 
         let reloaded = TDUserPreferences(defaults: defaults)
         XCTAssertEqual(reloaded.hostQualityProfile, .studio44410)
+        XCTAssertEqual(reloaded.hostColorSpace, .sRGB)
+        XCTAssertTrue(reloaded.hostAudioStreamingEnabled)
+        XCTAssertTrue(reloaded.hostAutoStartOnLaunch)
         XCTAssertEqual(reloaded.hostBitrateMbps, 220)
         XCTAssertEqual(reloaded.clientHostIP, "10.99.40.1")
         XCTAssertTrue(reloaded.clientShowMiniHUD)
+        XCTAssertTrue(reloaded.clientAudioPlaybackEnabled)
+        XCTAssertTrue(reloaded.clientAutoConnectOnLaunch)
     }
 
     func testHardwareHEVC444EncodeDecodeToIOSurface() throws {

@@ -34,6 +34,7 @@ public struct TDEncoderConfig: Sendable, Equatable {
     public var fps: Int
     public var bitrateMbps: Int
     public var qualityProfile: TDQualityProfile
+    public var colorSpace: TDColorSpace
     public var codec: TDVideoCodec { qualityProfile.codec }
 
     public var capturePixelFormat: OSType {
@@ -53,7 +54,8 @@ public struct TDEncoderConfig: Sendable, Equatable {
         height: Int32,
         fps: Int = 60,
         bitrateMbps: Int = 150,
-        qualityProfile: TDQualityProfile = .crisp444
+        qualityProfile: TDQualityProfile = .crisp444,
+        colorSpace: TDColorSpace = .displayP3
     ) {
         self.streamID = streamID
         // Ensure even dimensions required by NV12/HEVC hardware encoders.
@@ -62,6 +64,7 @@ public struct TDEncoderConfig: Sendable, Equatable {
         self.fps = max(15, min(120, fps))
         self.bitrateMbps = max(10, min(400, bitrateMbps))
         self.qualityProfile = qualityProfile
+        self.colorSpace = colorSpace
     }
 
     public init(
@@ -140,6 +143,17 @@ public final class TDVideoEncoder: @unchecked Sendable {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateBps))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: config.fps * 5))
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 5.0))
+
+        // Signal Display P3 or Rec.709 colorimetry in the bitstream.
+        if config.colorSpace == .displayP3 {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_P3_D65)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+        } else {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+        }
 
         switch config.qualityProfile {
         case .crisp444:

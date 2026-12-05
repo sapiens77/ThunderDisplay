@@ -1,0 +1,56 @@
+name: Bug Report
+description: Report a display, latency, connection, or crash issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: ThunderDisplay Version
+      placeholder: "e.g. v0.4.1"
+    validations:
+      required: true
+  - type: input
+    id: host-mac
+    attributes:
+      label: Host Mac (Model & macOS Version)
+      placeholder: "e.g. Mac mini M4, macOS 15.x / 27.x"
+    validations:
+      required: true
+  - type: input
+    id: hub-mac
+    attributes:
+      label: Display Hub Mac (Model, macOS Version & Attached Monitors)
+      placeholder: "e.g. Mac mini M4, 2560x1440 + 4K"
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Network Connection Type
+      options:
+        - Thunderbolt Bridge (40Gbps)
+        - Wired Ethernet (1GbE / 2.5GbE / 10GbE)
+        - Wi-Fi / Tailscale
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Quality Profile
+      options:
+        - LOSSLESS LZ4
+        - HEVC 10-bit 4:4:4
+        - HEVC 4:4:4
+        - HEVC 10-bit 4:2:0
+        - HEVC 8-bit 4:2:0
+        - H.264 High
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue and steps to reproduce. Include any logs from the app console.
+    validations:
+      required: true

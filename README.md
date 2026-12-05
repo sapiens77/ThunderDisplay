@@ -4,6 +4,7 @@
 
 [한국어 문서 (Korean)](README.ko.md) · [Full Changelog (v0.0.1 → v0.4.1)](CHANGELOG.md)
 
+![CI](https://github.com/sapiens77/ThunderDisplay/actions/workflows/ci.yml/badge.svg)
 ![Platform](https://img.shields.io/badge/platform-macOS%2015%2B%20(Apple%20Silicon)-black?logo=apple)
 ![Swift](https://img.shields.io/badge/Swift-6.0-orange?logo=swift)
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -63,7 +64,17 @@ Apple Silicon Mac minis (M4 / M4 Pro) are limited to **3 physical external displ
 - Two Macs running **macOS 15+** (Apple Silicon recommended)
 - A **Thunderbolt 3 / 4 / 5 or USB4 (40 Gb/s)** cable connected between the **rear** Thunderbolt ports of both Macs *(front USB-C ports on Mac mini M4 are USB 3 only and do not support Thunderbolt Bridge)*
 
-### 1. Build the `.app` Bundle
+### 1. Download Pre-Built App or Build from Source
+
+**Option A — Download from [GitHub Releases](https://github.com/sapiens77/ThunderDisplay/releases/latest):**
+1. Download `ThunderDisplay-vX.Y.Z-arm64.zip` and unzip `ThunderDisplay.app`.
+2. Since the public zip is ad-hoc signed (not notarized), remove the quarantine attribute once:
+   ```bash
+   xattr -cr ThunderDisplay.app
+   ```
+3. Copy `ThunderDisplay.app` to both Macs.
+
+**Option B — Build locally (recommended for persistent macOS Screen Recording permissions):**
 ```bash
 git clone https://github.com/sapiens77/ThunderDisplay.git
 cd ThunderDisplay

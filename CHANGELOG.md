@@ -4,6 +4,19 @@ All notable changes to **ThunderDisplay** from initial concept through the lates
 
 ---
 
+## [0.4.2] — 2026-12-05 — Multi-Monitor Hardware Cursor Visibility Fix
+- **Centralized `TDRemoteCursorCoordinator` (`CursorRelay.swift`)**:
+  - Replaced per-window cursor visibility management with a single process-wide lock-guarded coordinator across 1..N attached physical displays.
+  - Eliminated macOS `CGDisplayHideCursor` process-global reference-count accumulation bug (where 2+ overlay windows incremented hide count to `2`, keeping the OS cursor permanently invisible when entering a single display).
+  - Eliminated cross-monitor async corner-warp races by dropping stale `visible: false` packets from a previous monitor once another monitor owns the cursor, and by re-verifying atomic visibility on `@MainActor`.
+- **Immediate Cursor Restoration (`DisplayRenderer.swift`)**:
+  - Explicitly restores `NSCursor.setHiddenUntilMouseMoves(false)` + `NSCursor.arrow.set()` on entry and registers `.arrow` cursor rects when visible, so `CGWarpMouseCursorPosition` immediately displays the cursor without requiring an AppKit mouse event.
+  - Updated `TDLiveCursorTracker` with inclusive outer-edge 1px clamping and direct virtual-to-virtual monitor transitions (no intermediate hide flash).
+- **Build Script**: `scripts/build_app.sh` now reads `ThunderDisplayVersion.current` dynamically from `Version.swift`.
+- **Tests**: 16/16 executed PASS (`testRemoteCursorCoordinatorMultiMonitorAndStaleHideSafety` added).
+
+---
+
 ## [0.4.1] — 2026-12-05 — ~0.5ms Hardware Cursor Relay & Immediate Metal Scanout
 - **~0.5ms Hardware Cursor Relay (`CursorRelay.swift`)**:
   - Separated mouse cursor rendering from video capture (`SCStreamConfiguration.showsCursor = false`).

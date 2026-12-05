@@ -241,7 +241,7 @@ private final class TDCursorHidingView: NSView {
         }
     }
 
-    private static let transparentCursor: NSCursor = {
+    static let transparentCursor: NSCursor = {
         let img = NSImage(size: NSSize(width: 1, height: 1))
         img.lockFocus()
         NSColor.clear.set()
@@ -254,6 +254,8 @@ private final class TDCursorHidingView: NSView {
         super.resetCursorRects()
         if hidesLocalCursor {
             addCursorRect(bounds, cursor: Self.transparentCursor)
+        } else {
+            addCursorRect(bounds, cursor: .arrow)
         }
     }
 }
@@ -275,8 +277,6 @@ public final class TDDisplayRenderWindow {
     private let hudLabel: NSTextField
     private var retainedPixelBuffer: CVPixelBuffer?
     private var hasReceivedFirstFrame = false
-    private var localCursorHidden = false
-    private let cursorStateLock = OSAllocatedUnfairLock(initialState: false)
 
     // Accessed from background network/encoder queues via nonisolated methods.
     private nonisolated(unsafe) var mailbox: TDDecodeMailbox!
@@ -430,17 +430,19 @@ public final class TDDisplayRenderWindow {
     public func show() {
         window.orderFrontRegardless()
         if isFullscreenOverlay {
-            hideLocalCursor()
+            setCursorHidden(true)
         }
     }
 
     public func hide() {
-        restoreLocalCursor()
+        setCursorHidden(false)
+        Self.applyGlobalCursorVisibility(true)
         window.orderOut(nil)
     }
 
     public func close() {
-        restoreLocalCursor()
+        setCursorHidden(false)
+        Self.applyGlobalCursorVisibility(true)
         mailbox.close()
         retainedPixelBuffer = nil
         videoLayer.contents = nil
@@ -448,27 +450,19 @@ public final class TDDisplayRenderWindow {
         window.close()
     }
 
-    private func hideLocalCursor() {
-        containerView.hidesLocalCursor = true
+    /// Updates this window's cursor rect without touching macOS's process-global refcounted CGDisplayHideCursor.
+    public func setCursorHidden(_ hidden: Bool) {
+        containerView.hidesLocalCursor = hidden
         window.invalidateCursorRects(for: containerView)
-        if let displayID = targetDisplayID {
-            if !localCursorHidden {
-                CGDisplayHideCursor(displayID)
-                localCursorHidden = true
-            }
-            let bounds = CGDisplayBounds(displayID)
-            // Park local cursor at the bottom-right corner pixel so it never sits at center
-            // even when ThunderDisplay is not the frontmost app on the Display Hub Mac.
-            let corner = CGPoint(x: bounds.maxX - 1.0, y: bounds.maxY - 1.0)
-            CGWarpMouseCursorPosition(corner)
-        }
     }
 
-    private func restoreLocalCursor() {
-        containerView.hidesLocalCursor = false
-        if localCursorHidden, let displayID = targetDisplayID {
-            CGDisplayShowCursor(displayID)
-            localCursorHidden = false
+    /// Immediately switches the active macOS cursor image on MainActor without waiting for a mouse-move event.
+    public static func applyGlobalCursorVisibility(_ visible: Bool) {
+        if visible {
+            NSCursor.setHiddenUntilMouseMoves(false)
+            NSCursor.arrow.set()
+        } else {
+            TDCursorHidingView.transparentCursor.set()
         }
     }
 
@@ -485,53 +479,6 @@ public final class TDDisplayRenderWindow {
     /// Safe to invoke directly on any background queue (bit-exact LZ4 lossless tile frame!).
     public nonisolated func enqueueLosslessTileFrame(_ packet: TDPacket) {
         mailbox.enqueueLosslessTileFrame(packet)
-    }
-
-    /// Zero-hop ~0.05ms hardware cursor update directly on the network receive queue.
-    /// Moves the Display Hub Mac's native OS cursor to exact normalized coordinates when active,
-    /// and hides/parks it in the corner when the cursor leaves this virtual display.
-    public nonisolated func applyRemoteCursorState(_ state: TDCursorStatePayload) {
-        guard let displayID = targetDisplayID else { return }
-        let bounds = CGDisplayBounds(displayID)
-        guard bounds.width > 1, bounds.height > 1 else { return }
-
-        let visibilityChanged = cursorStateLock.withLock { prevVisible -> Bool in
-            let changed = (prevVisible != state.visible)
-            prevVisible = state.visible
-            return changed
-        }
-
-        if state.visible {
-            let tx = bounds.minX + state.normalizedX * bounds.width
-            let ty = bounds.minY + state.normalizedY * bounds.height
-            CGWarpMouseCursorPosition(CGPoint(x: tx, y: ty))
-            if visibilityChanged {
-                DispatchQueue.main.async { [weak self] in
-                    self?.setRelayedCursorVisible(true)
-                }
-            }
-        } else {
-            let corner = CGPoint(x: bounds.maxX - 1.0, y: bounds.maxY - 1.0)
-            CGWarpMouseCursorPosition(corner)
-            if visibilityChanged {
-                DispatchQueue.main.async { [weak self] in
-                    self?.setRelayedCursorVisible(false)
-                }
-            }
-        }
-    }
-
-    private func setRelayedCursorVisible(_ visible: Bool) {
-        if visible {
-            containerView.hidesLocalCursor = false
-            window.invalidateCursorRects(for: containerView)
-            if localCursorHidden, let displayID = targetDisplayID {
-                CGDisplayShowCursor(displayID)
-                localCursorHidden = false
-            }
-        } else if isFullscreenOverlay {
-            hideLocalCursor()
-        }
     }
 
     private func presentLatestSurface() {

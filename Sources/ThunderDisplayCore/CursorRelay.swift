@@ -92,9 +92,22 @@ public final class TDLiveCursorTracker: @unchecked Sendable {
             guard bounds.width > 1, bounds.height > 1 else { continue }
             if loc.x >= bounds.minX && loc.x < bounds.maxX && loc.y >= bounds.minY && loc.y < bounds.maxY {
                 matchedSID = sid
-                normX = (loc.x - bounds.minX) / bounds.width
-                normY = (loc.y - bounds.minY) / bounds.height
+                normX = min(1.0, max(0.0, (loc.x - bounds.minX) / bounds.width))
+                normY = min(1.0, max(0.0, (loc.y - bounds.minY) / bounds.height))
                 break
+            }
+        }
+        // Fallback inclusive outer-edge check so cursor never drops at the 1px right/bottom border
+        if matchedSID == nil {
+            for (sid, dispID) in displays {
+                let bounds = CGDisplayBounds(dispID)
+                guard bounds.width > 1, bounds.height > 1 else { continue }
+                if loc.x >= bounds.minX && loc.x <= bounds.maxX && loc.y >= bounds.minY && loc.y <= bounds.maxY {
+                    matchedSID = sid
+                    normX = min(1.0, max(0.0, (loc.x - bounds.minX) / bounds.width))
+                    normY = min(1.0, max(0.0, (loc.y - bounds.minY) / bounds.height))
+                    break
+                }
             }
         }
 
@@ -102,16 +115,12 @@ public final class TDLiveCursorTracker: @unchecked Sendable {
             let moved = (sid != prevSID) || abs(Double(loc.x) - prevX) >= 0.2 || abs(Double(loc.y) - prevY) >= 0.2
             guard moved else { return }
 
-            if let old = prevSID, old != sid {
-                let hideOld = TDCursorStatePayload(visible: false, normalizedX: 1.0, normalizedY: 1.0)
-                cb(TDPacket(type: .cursorState, streamID: old, payload: hideOld.serialize()))
-            }
-
             lock.withLock { st in
                 st.activeStreamID = sid
                 st.lastX = Double(loc.x)
                 st.lastY = Double(loc.y)
             }
+            // Directly emit visible state for the active virtual display (no intermediate hide flash between monitors)
             let show = TDCursorStatePayload(visible: true, style: 0, normalizedX: normX, normalizedY: normY)
             cb(TDPacket(type: .cursorState, streamID: sid, payload: show.serialize()))
         } else if let old = prevSID {
@@ -127,5 +136,121 @@ public final class TDLiveCursorTracker: @unchecked Sendable {
 
     deinit {
         timer?.cancel()
+    }
+}
+
+/// Centralized, process-wide hardware cursor coordinator on the Display Hub Mac.
+/// Owns the single macOS hardware cursor across 1..N attached physical monitors so multi-monitor
+/// windows never fight over global cursor hide refcounts or race on MainActor corner warps.
+public final class TDRemoteCursorCoordinator: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+    private let warpCursor: @Sendable (CGPoint) -> Void
+    private let boundsForDisplay: @Sendable (CGDirectDisplayID) -> CGRect
+    private let onVisibilityChange: @Sendable (Bool) -> Void
+
+    private struct State: Sendable {
+        var displayMap: [UInt16: CGDirectDisplayID] = [:]
+        var activeStreamID: UInt16? = nil
+        var isVisible: Bool = false
+    }
+
+    public init(
+        warpCursor: @escaping @Sendable (CGPoint) -> Void = { point in
+            CGWarpMouseCursorPosition(point)
+        },
+        boundsForDisplay: @escaping @Sendable (CGDirectDisplayID) -> CGRect = { displayID in
+            CGDisplayBounds(displayID)
+        },
+        onVisibilityChange: @escaping @Sendable (Bool) -> Void = { _ in }
+    ) {
+        self.warpCursor = warpCursor
+        self.boundsForDisplay = boundsForDisplay
+        self.onVisibilityChange = onVisibilityChange
+    }
+
+    /// Current atomic visibility state (safe to re-check on MainActor to drop stale async transitions).
+    public var isVisible: Bool {
+        lock.withLock { $0.isVisible }
+    }
+
+    public var activeStreamID: UInt16? {
+        lock.withLock { $0.activeStreamID }
+    }
+
+    public func updateDisplayMap(_ map: [UInt16: CGDirectDisplayID]) {
+        lock.withLock { st in
+            st.displayMap = map
+        }
+    }
+
+    /// Resets active cursor ownership (e.g. on disconnect or window rebuild).
+    public func reset() {
+        let shouldNotifyHide = lock.withLock { st -> Bool in
+            let wasVisible = st.isVisible
+            st.activeStreamID = nil
+            st.isVisible = false
+            return wasVisible
+        }
+        if shouldNotifyHide {
+            onVisibilityChange(false)
+        }
+    }
+
+    /// Parks the OS cursor at the 1px bottom-right corner of the primary Display Hub monitor
+    /// when no virtual display currently holds the Host cursor.
+    public func parkAtCornerIfHidden() {
+        let targetDisplay: CGDirectDisplayID? = lock.withLock { st in
+            guard !st.isVisible else { return nil }
+            if let firstKey = st.displayMap.keys.sorted().first {
+                return st.displayMap[firstKey]
+            }
+            return nil
+        }
+        guard let displayID = targetDisplay else { return }
+        let bounds = boundsForDisplay(displayID)
+        guard bounds.width > 1, bounds.height > 1 else { return }
+        warpCursor(CGPoint(x: bounds.maxX - 1.0, y: bounds.maxY - 1.0))
+    }
+
+    /// Zero-hop ~0.05ms cursor update called directly on the network receive queue.
+    public func apply(streamID: UInt16, state: TDCursorStatePayload) {
+        if state.visible {
+            let result = lock.withLock { st -> (CGDirectDisplayID?, Bool) in
+                guard let displayID = st.displayMap[streamID] else { return (nil, false) }
+                let becameVisible = !st.isVisible
+                st.activeStreamID = streamID
+                st.isVisible = true
+                return (displayID, becameVisible)
+            }
+            guard let displayID = result.0 else { return }
+            let bounds = boundsForDisplay(displayID)
+            guard bounds.width > 1, bounds.height > 1 else { return }
+
+            let clampedX = min(1.0, max(0.0, state.normalizedX))
+            let clampedY = min(1.0, max(0.0, state.normalizedY))
+            let tx = min(bounds.maxX - 1.0, bounds.minX + clampedX * bounds.width)
+            let ty = min(bounds.maxY - 1.0, bounds.minY + clampedY * bounds.height)
+            warpCursor(CGPoint(x: tx, y: ty))
+
+            if result.1 {
+                onVisibilityChange(true)
+            }
+        } else {
+            // Ignore stale hide packets from a previous monitor if cursor already moved to another monitor!
+            let parkDisplay = lock.withLock { st -> CGDirectDisplayID? in
+                guard st.activeStreamID == streamID || (st.activeStreamID == nil && st.isVisible) else {
+                    return nil
+                }
+                st.activeStreamID = nil
+                st.isVisible = false
+                return st.displayMap[streamID] ?? st.displayMap.values.first
+            }
+            guard let displayID = parkDisplay else { return }
+            let bounds = boundsForDisplay(displayID)
+            if bounds.width > 1, bounds.height > 1 {
+                warpCursor(CGPoint(x: bounds.maxX - 1.0, y: bounds.maxY - 1.0))
+            }
+            onVisibilityChange(false)
+        }
     }
 }

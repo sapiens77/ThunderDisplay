@@ -716,6 +716,7 @@ public final class TDClientController {
     private var videoConnections: [UInt16: TDConnection] = [:]
     private var renderWindows: [UInt16: TDDisplayRenderWindow] = [:]
     private let fastVideoDispatchLock = OSAllocatedUnfairLock(initialState: FastVideoState())
+    private var cursorCoordinator: TDRemoteCursorCoordinator!
     private let audioPlayer = TDAudioPlayer()
     private let sleepPreventer = TDDisplaySleepPreventer()
     private var statsTimer: Timer?
@@ -749,6 +750,19 @@ public final class TDClientController {
         self.metalEDREnabled = preferences.clientMetalEDREnabled
         self.launchAtLogin = TDLoginItemManager.isEnabled
         self.audioPlayer.setEnabled(preferences.clientAudioPlaybackEnabled)
+
+        self.cursorCoordinator = TDRemoteCursorCoordinator { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                // Re-read atomic visibility on MainActor so stale async transitions can never hide an active cursor.
+                let isNowVisible = self.cursorCoordinator.isVisible
+                let hideLocal = !isNowVisible && self.fullscreenOverlayMode && self.overlaysVisible
+                for win in self.renderWindows.values {
+                    win.setCursorHidden(hideLocal)
+                }
+                TDDisplayRenderWindow.applyGlobalCursorVisibility(!hideLocal)
+            }
+        }
 
         rescanPhysicalMonitors()
         startBonjourDiscovery()
@@ -891,6 +905,7 @@ public final class TDClientController {
 
         let videoLock = fastVideoDispatchLock
         let audio = audioPlayer
+        let cursorCoord = cursorCoordinator!
         conn.onPacket = { [weak self] packet in
             switch packet.header.type {
             case .videoFormat:
@@ -914,8 +929,7 @@ public final class TDClientController {
                 audio.enqueueAudioPacket(packet)
             case .cursorState:
                 if let cursor = try? TDCursorStatePayload.deserialize(from: packet.payload) {
-                    let win = videoLock.withLock { $0.windows[packet.header.streamID] }
-                    win?.applyRemoteCursorState(cursor)
+                    cursorCoord.apply(streamID: packet.header.streamID, state: cursor)
                 }
             default:
                 Task { @MainActor in
@@ -985,6 +999,17 @@ public final class TDClientController {
         fastVideoDispatchLock.withLock { st in
             st.windows = snapshotWindows
             st.frameCounts.removeAll()
+        }
+        var displayMap: [UInt16: CGDirectDisplayID] = [:]
+        for (sid, win) in renderWindows {
+            if let dispID = win.targetDisplayID {
+                displayMap[sid] = dispID
+            }
+        }
+        cursorCoordinator.updateDisplayMap(displayMap)
+        if fullscreenOverlayMode && overlaysVisible {
+            cursorCoordinator.parkAtCornerIfHidden()
+            TDDisplayRenderWindow.applyGlobalCursorVisibility(false)
         }
 
         // Open dedicated per-display TCP video connections to eliminate HOL blocking for multi-monitor 4K
@@ -1095,9 +1120,12 @@ public final class TDClientController {
             st.windows.removeAll()
             st.frameCounts.removeAll()
         }
+        cursorCoordinator.reset()
+        cursorCoordinator.updateDisplayMap([:])
         for win in renderWindows.values {
             win.close()
         }
+        TDDisplayRenderWindow.applyGlobalCursorVisibility(true)
         renderWindows.removeAll()
         receivedFrameCounts.removeAll()
         prevFrameCounts.removeAll()

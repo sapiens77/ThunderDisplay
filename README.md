@@ -7,7 +7,7 @@
 ![Platform](https://img.shields.io/badge/platform-macOS%2015%2B%20(Apple%20Silicon)-black?logo=apple)
 ![Swift](https://img.shields.io/badge/Swift-6.0-orange?logo=swift)
 ![License](https://img.shields.io/badge/license-MIT-blue)
-![Version](https://img.shields.io/badge/version-0.3.0-brightgreen)
+![Version](https://img.shields.io/badge/version-0.3.1-brightgreen)
 
 ---
 

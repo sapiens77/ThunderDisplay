@@ -415,6 +415,11 @@ public final class TDHostController {
 
                 try await pipeline.start()
                 capturePipelines[sid] = pipeline
+                // Ensure a fresh keyframe arrives after dedicated video channel finishes binding.
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    self?.capturePipelines[sid]?.forceKeyframe()
+                }
                 let isDedicated = channelLock.withLock { $0[sid] != nil }
                 activeStreams[sid] = TDStreamLiveStats(
                     streamID: sid,

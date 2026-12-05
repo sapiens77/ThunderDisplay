@@ -19,8 +19,12 @@ public enum TDScreenCaptureError: Error, LocalizedError {
     }
 }
 
+private struct SendableCapturedBuffer: @unchecked Sendable {
+    let pixelBuffer: CVPixelBuffer
+}
+
 /// Captures a specific macOS display (typically a CGVirtualDisplay) using ScreenCaptureKit
-/// and feeds NV12 GPU frames straight into `TDVideoEncoder`.
+/// and feeds GPU frames straight into `TDVideoEncoder`.
 public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStreamOutput, SCStreamDelegate {
     public let streamID: UInt16
     public let displayID: CGDirectDisplayID
@@ -31,14 +35,17 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
     private let audioQueue: DispatchQueue
     private var stream: SCStream?
     private var encoder: TDVideoEncoder?
+    private var activeFilter: SCContentFilter?
+    private var activeStreamConfig: SCStreamConfiguration?
     private let onPackets: @Sendable ([TDPacket]) -> Void
     private let onAudioPacket: (@Sendable (TDPacket) -> Void)?
     private let onError: @Sendable (String) -> Void
     private let statsLock = OSAllocatedUnfairLock(initialState: Stats())
 
-    private struct Stats {
+    private struct Stats: Sendable {
         var framesCaptured: UInt64 = 0
         var bytesEncoded: UInt64 = 0
+        var lastBuffer: SendableCapturedBuffer? = nil
     }
 
     public init(
@@ -113,6 +120,9 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
         }
         streamConfig.queueDepth = 5
 
+        self.activeFilter = filter
+        self.activeStreamConfig = streamConfig
+
         let scStream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
         try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
         if captureAudio {
@@ -120,10 +130,55 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
         }
         try await scStream.startCapture()
         self.stream = scStream
+
+        // Guarantee an initial frame even on a completely static newly-created virtual display
+        // where ScreenCaptureKit might not emit a .complete frame until pixel movement occurs.
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard let self else { return }
+            let count = self.statsLock.withLock { $0.framesCaptured }
+            if count == 0 {
+                await self.captureAndEncodeInitialSnapshot()
+            }
+        }
+    }
+
+    private func captureAndEncodeInitialSnapshot() async {
+        guard let filter = activeFilter, let cfg = activeStreamConfig, let enc = encoder else { return }
+        do {
+            let sb = try await SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg)
+            guard let pb = CMSampleBufferGetImageBuffer(sb) else { return }
+            let boxed = SendableCapturedBuffer(pixelBuffer: pb)
+            statsLock.withLock { st in
+                st.framesCaptured += 1
+                st.lastBuffer = boxed
+            }
+            sampleQueue.async {
+                enc.forceNextKeyframe()
+                let nowPTS = CMClockGetTime(CMClockGetHostTimeClock())
+                try? enc.encode(pixelBuffer: boxed.pixelBuffer, presentationTimeStamp: nowPTS)
+            }
+        } catch {
+            // Non-fatal: normal SCStream frames will still arrive on display activity.
+        }
     }
 
     public func forceKeyframe() {
         encoder?.forceNextKeyframe()
+        // If the display is static, immediately re-encode the cached pixel buffer as a keyframe
+        // so dedicated video channels and newly attached receivers render instantly without waiting.
+        let cached = statsLock.withLock { $0.lastBuffer }
+        if let cached, let enc = encoder {
+            sampleQueue.async {
+                enc.forceNextKeyframe()
+                let nowPTS = CMClockGetTime(CMClockGetHostTimeClock())
+                try? enc.encode(pixelBuffer: cached.pixelBuffer, presentationTimeStamp: nowPTS)
+            }
+        } else {
+            Task { [weak self] in
+                await self?.captureAndEncodeInitialSnapshot()
+            }
+        }
     }
 
     public func stop() async {
@@ -131,6 +186,9 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
             try? await scStream.stopCapture()
             stream = nil
         }
+        statsLock.withLock { $0.lastBuffer = nil }
+        activeFilter = nil
+        activeStreamConfig = nil
         encoder?.invalidate()
         encoder = nil
     }
@@ -165,7 +223,11 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
 
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        statsLock.withLock { $0.framesCaptured += 1 }
+        let boxed = SendableCapturedBuffer(pixelBuffer: pixelBuffer)
+        statsLock.withLock { st in
+            st.framesCaptured += 1
+            st.lastBuffer = boxed
+        }
         try? encoder?.encode(pixelBuffer: pixelBuffer, presentationTimeStamp: pts)
     }
 

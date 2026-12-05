@@ -1,14 +1,18 @@
+<p align="center">
+  <img src="docs/assets/app-icon.png" width="112" height="112" alt="ThunderDisplay App Icon" />
+</p>
+
 # ⚡ ThunderDisplay
 
 **Turn a spare Mac into a multi-monitor 40Gbps Thunderbolt Display Hub — bypass Apple Silicon external display limits and run 5–6+ monitors as a single native macOS desktop.**
 
-[한국어 문서 (Korean)](README.ko.md) · [Full Changelog (v0.0.1 → v0.4.6)](CHANGELOG.md)
+[한국어 문서 (Korean)](README.ko.md) · [Full Changelog (v0.0.1 → v0.4.7)](CHANGELOG.md)
 
 ![CI](https://github.com/sapiens77/ThunderDisplay/actions/workflows/ci.yml/badge.svg)
 ![Platform](https://img.shields.io/badge/platform-macOS%2015%2B%20(Apple%20Silicon)-black?logo=apple)
 ![Swift](https://img.shields.io/badge/Swift-6.0-orange?logo=swift)
 ![License](https://img.shields.io/badge/license-MIT-blue)
-![Version](https://img.shields.io/badge/version-0.4.6-brightgreen)
+![Version](https://img.shields.io/badge/version-0.4.7-brightgreen)
 
 ---
 

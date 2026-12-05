@@ -4,6 +4,15 @@ All notable changes to **ThunderDisplay** from initial concept through the lates
 
 ---
 
+## [0.4.7] — 2026-12-05 — Minimalist Line-Art App Icon & Branding
+- **Custom macOS App Icon (`Resources/AppIcon.icns`, `scripts/generate_icon.swift`)**:
+  - Designed a sleek minimalist line-art icon featuring dual widescreen monitor outlines bridged by a single continuous cyan-to-gold Thunderbolt pulse line inside a dark obsidian macOS squircle.
+  - Added deterministic multi-resolution (`16×16` → `1024×1024`) CoreGraphics vector icon generator and wired `CFBundleIconFile = AppIcon` into `scripts/build_app.sh` for Finder, Dock, Spotlight, and GitHub Releases.
+- **In-App SwiftUI Header Logo (`ContentView.swift`)**:
+  - Added matching vector `ThunderDisplayLogoView` in the app header bar and featured `docs/assets/app-icon.png` in `README.md` / `README.ko.md`.
+
+---
+
 ## [0.4.6] — 2026-12-05 — 2-Phase Batch Provisioning for 3+ Extended Displays
 - **2-Phase Batch Virtual Display Provisioning (`SessionControllers.swift`)**:
   - Fixed an issue where the 3rd extended display could drop out with 0 bytes during simultaneous 3-monitor startup due to cascading macOS WindowServer display reconfigurations.

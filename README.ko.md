@@ -1,8 +1,12 @@
+<p align="center">
+  <img src="docs/assets/app-icon.png" width="112" height="112" alt="ThunderDisplay 앱 로고" />
+</p>
+
 # ⚡ ThunderDisplay
 
 **여분의 Mac을 40Gbps 썬더볼트 멀티 디스플레이 허브로 — Apple Silicon 외장 모니터 개수 제한(1~3대)을 돌파해 총 5~6대 이상의 모니터를 하나의 네이티브 macOS 데스크톱으로 확장합니다.**
 
-[English README](README.md) · [전체 변경 이력 (v0.0.1 → v0.4.6)](CHANGELOG.md)
+[English README](README.md) · [전체 변경 이력 (v0.0.1 → v0.4.7)](CHANGELOG.md)
 
 ---
 

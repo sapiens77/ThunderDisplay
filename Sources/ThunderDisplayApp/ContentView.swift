@@ -33,9 +33,7 @@ struct ContentView: View {
 
     private var headerBar: some View {
         HStack(spacing: 14) {
-            Image(systemName: "bolt.horizontal.circle.fill")
-                .font(.system(size: 26))
-                .foregroundStyle(.yellow)
+            ThunderDisplayLogoView(size: 38)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
@@ -467,6 +465,95 @@ private struct ClientDashboardView: View {
 
             LogConsoleView(logs: controller.logs)
         }
+    }
+}
+
+struct ThunderDisplayLogoView: View {
+    let size: CGFloat
+
+    var body: some View {
+        Canvas { context, canvasSize in
+            let w = canvasSize.width
+            let h = canvasSize.height
+            let s = min(w, h) / 100.0
+
+            // Squircle dark obsidian background
+            let rect = CGRect(x: 1 * s, y: 1 * s, width: 98 * s, height: 98 * s)
+            let bgPath = Path(roundedRect: rect, cornerRadius: 22 * s)
+            context.fill(
+                bgPath,
+                with: .linearGradient(
+                    Gradient(colors: [
+                        Color(red: 0.11, green: 0.13, blue: 0.20),
+                        Color(red: 0.04, green: 0.05, blue: 0.09)
+                    ]),
+                    startPoint: CGPoint(x: w / 2, y: 0),
+                    endPoint: CGPoint(x: w / 2, y: h)
+                )
+            )
+            context.stroke(bgPath, with: .color(.white.opacity(0.16)), lineWidth: max(1.0, 1.4 * s))
+
+            let cy = 48.0 * s
+            let monW = 31.0 * s
+            let monH = 23.0 * s
+            let r = 3.8 * s
+            let gap = 5.5 * s
+            let leftRect = CGRect(x: 13.5 * s, y: cy - monH / 2, width: monW, height: monH)
+            let rightRect = CGRect(x: 55.5 * s, y: cy - monH / 2, width: monW, height: monH)
+            let strokeStyle = StrokeStyle(lineWidth: max(1.5, 2.5 * s), lineCap: .round, lineJoin: .round)
+
+            // Left open C-frame monitor
+            var leftPath = Path()
+            leftPath.move(to: CGPoint(x: leftRect.maxX, y: cy - gap))
+            leftPath.addArc(tangent1End: CGPoint(x: leftRect.maxX, y: leftRect.minY), tangent2End: CGPoint(x: leftRect.minX, y: leftRect.minY), radius: r)
+            leftPath.addArc(tangent1End: CGPoint(x: leftRect.minX, y: leftRect.minY), tangent2End: CGPoint(x: leftRect.minX, y: leftRect.maxY), radius: r)
+            leftPath.addArc(tangent1End: CGPoint(x: leftRect.minX, y: leftRect.maxY), tangent2End: CGPoint(x: leftRect.maxX, y: leftRect.maxY), radius: r)
+            leftPath.addArc(tangent1End: CGPoint(x: leftRect.maxX, y: leftRect.maxY), tangent2End: CGPoint(x: leftRect.maxX, y: cy + gap), radius: r)
+            leftPath.addLine(to: CGPoint(x: leftRect.maxX, y: cy + gap))
+            context.stroke(leftPath, with: .color(.white.opacity(0.95)), style: strokeStyle)
+
+            // Right mirrored C-frame monitor
+            var rightPath = Path()
+            rightPath.move(to: CGPoint(x: rightRect.minX, y: cy + gap))
+            rightPath.addArc(tangent1End: CGPoint(x: rightRect.minX, y: rightRect.maxY), tangent2End: CGPoint(x: rightRect.maxX, y: rightRect.maxY), radius: r)
+            rightPath.addArc(tangent1End: CGPoint(x: rightRect.maxX, y: rightRect.maxY), tangent2End: CGPoint(x: rightRect.maxX, y: rightRect.minY), radius: r)
+            rightPath.addArc(tangent1End: CGPoint(x: rightRect.maxX, y: rightRect.minY), tangent2End: CGPoint(x: rightRect.minX, y: rightRect.minY), radius: r)
+            rightPath.addArc(tangent1End: CGPoint(x: rightRect.minX, y: rightRect.minY), tangent2End: CGPoint(x: rightRect.minX, y: cy - gap), radius: r)
+            rightPath.addLine(to: CGPoint(x: rightRect.minX, y: cy - gap))
+            context.stroke(rightPath, with: .color(.white.opacity(0.95)), style: strokeStyle)
+
+            // Minimal floating monitor base lines
+            var bases = Path()
+            let baseY = leftRect.maxY + 5.5 * s
+            bases.move(to: CGPoint(x: leftRect.midX - 6.5 * s, y: baseY))
+            bases.addLine(to: CGPoint(x: leftRect.midX + 6.5 * s, y: baseY))
+            bases.move(to: CGPoint(x: rightRect.midX - 6.5 * s, y: baseY))
+            bases.addLine(to: CGPoint(x: rightRect.midX + 6.5 * s, y: baseY))
+            context.stroke(bases, with: .color(.white.opacity(0.45)), style: StrokeStyle(lineWidth: max(1.2, 1.9 * s), lineCap: .round))
+
+            // Electric cyan -> gold -> cyan Thunderbolt pulse line
+            var bolt = Path()
+            bolt.move(to: CGPoint(x: 24.0 * s, y: cy))
+            bolt.addLine(to: CGPoint(x: 42.5 * s, y: cy))
+            bolt.addLine(to: CGPoint(x: 51.0 * s, y: cy - 12.5 * s))
+            bolt.addLine(to: CGPoint(x: 49.0 * s, y: cy + 12.5 * s))
+            bolt.addLine(to: CGPoint(x: 57.5 * s, y: cy))
+            bolt.addLine(to: CGPoint(x: 76.0 * s, y: cy))
+            context.stroke(
+                bolt,
+                with: .linearGradient(
+                    Gradient(colors: [
+                        Color(red: 0.24, green: 0.84, blue: 0.99),
+                        Color(red: 0.99, green: 0.84, blue: 0.26),
+                        Color(red: 0.24, green: 0.84, blue: 0.99)
+                    ]),
+                    startPoint: CGPoint(x: 23 * s, y: cy),
+                    endPoint: CGPoint(x: 77 * s, y: cy)
+                ),
+                style: StrokeStyle(lineWidth: max(1.6, 2.6 * s), lineCap: .round, lineJoin: .round)
+            )
+        }
+        .frame(width: size, height: size)
     }
 }
 

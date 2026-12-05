@@ -8,7 +8,7 @@ import os
 final class ThunderDisplayCoreTests: XCTestCase {
 
     func testVersionMetadata() {
-        XCTAssertEqual(ThunderDisplayVersion.current, "0.4.4")
+        XCTAssertEqual(ThunderDisplayVersion.current, "0.4.5")
         XCTAssertEqual(ThunderDisplayVersion.protocolVersion, 1)
         XCTAssertEqual(ThunderDisplayVersion.bonjourServiceType, "_thunderdisplay._tcp")
         // Verify odd encoder dimensions are normalized to even for NV12/HEVC compatibility.
@@ -799,5 +799,21 @@ final class ThunderDisplayCoreTests: XCTestCase {
         policy.handleScreenLocked()
         XCTAssertTrue(policy.handleSessionBecameActive())
         XCTAssertFalse(policy.isScreenLocked)
+    }
+
+    func testSelfAddressLoopbackGuard() {
+        let fakeLocalIPs = ["10.99.40.1", "192.168.0.10"]
+        let fakeHostNames = ["Host-Mac.local", "Host-Mac"]
+
+        XCTAssertTrue(TDNetworkInterfaceScanner.isSelfAddress("127.0.0.1", localIPs: fakeLocalIPs, localHostNames: fakeHostNames))
+        XCTAssertTrue(TDNetworkInterfaceScanner.isSelfAddress("localhost", localIPs: fakeLocalIPs, localHostNames: fakeHostNames))
+        XCTAssertTrue(TDNetworkInterfaceScanner.isSelfAddress("::1", localIPs: fakeLocalIPs, localHostNames: fakeHostNames))
+        XCTAssertTrue(TDNetworkInterfaceScanner.isSelfAddress("10.99.40.1", localIPs: fakeLocalIPs, localHostNames: fakeHostNames))
+        XCTAssertTrue(TDNetworkInterfaceScanner.isSelfAddress(" 10.99.40.1 ", localIPs: fakeLocalIPs, localHostNames: fakeHostNames))
+        XCTAssertTrue(TDNetworkInterfaceScanner.isSelfAddress("host-mac.local", localIPs: fakeLocalIPs, localHostNames: fakeHostNames))
+
+        XCTAssertFalse(TDNetworkInterfaceScanner.isSelfAddress("10.99.40.2", localIPs: fakeLocalIPs, localHostNames: fakeHostNames))
+        XCTAssertFalse(TDNetworkInterfaceScanner.isSelfAddress("192.168.0.25", localIPs: fakeLocalIPs, localHostNames: fakeHostNames))
+        XCTAssertFalse(TDNetworkInterfaceScanner.isSelfAddress("Display-Hub.local", localIPs: fakeLocalIPs, localHostNames: fakeHostNames))
     }
 }

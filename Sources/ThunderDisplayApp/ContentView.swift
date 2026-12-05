@@ -13,9 +13,17 @@ struct ContentView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     if selectedMode == .host {
-                        HostDashboardView(controller: hostController)
+                        HostDashboardView(
+                            controller: hostController,
+                            isClientActive: clientController.isSessionActive,
+                            onDisconnectClient: { clientController.disconnect() }
+                        )
                     } else {
-                        ClientDashboardView(controller: clientController)
+                        ClientDashboardView(
+                            controller: clientController,
+                            isHostRunning: hostController.isListening,
+                            onStopHost: { hostController.stopServer() }
+                        )
                     }
                 }
                 .padding(20)
@@ -62,9 +70,27 @@ struct ContentView: View {
 
 private struct HostDashboardView: View {
     @Bindable var controller: TDHostController
+    let isClientActive: Bool
+    let onDisconnectClient: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if isClientActive {
+                HStack(spacing: 12) {
+                    Label("현재 Display Hub 모드가 활성화되어 있어 Host 서버 시작이 잠겨 있습니다.", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.callout.bold())
+                    Spacer()
+                    Button("Display Hub 연결 중지") {
+                        onDisconnectClient()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                }
+                .padding(12)
+                .background(.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+            }
+
             // 1. Permission & Virtual Display Support banner
             HStack(spacing: 12) {
                 Label(
@@ -111,6 +137,7 @@ private struct HostDashboardView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(controller.isListening ? .red : .accentColor)
+                        .disabled(!controller.isListening && isClientActive)
 
                         Button(controller.isLocalSelfTestActive ? "로컬 셀프테스트 중지" : "가상 모니터 1대 로컬 셀프테스트") {
                             controller.toggleLocalSelfTest()
@@ -282,9 +309,27 @@ private struct HostDashboardView: View {
 
 private struct ClientDashboardView: View {
     @Bindable var controller: TDClientController
+    let isHostRunning: Bool
+    let onStopHost: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            if isHostRunning {
+                HStack(spacing: 12) {
+                    Label("현재 이 Mac은 [Host Mac (Sender)] 서버 실행 중입니다. 자기 연결 루프 방지를 위해 Display Hub 연결이 잠겨 있습니다.", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.callout.bold())
+                    Spacer()
+                    Button("Host 서버 중지") {
+                        onStopHost()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                }
+                .padding(12)
+                .background(.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+            }
+
             // 1. Host Connection Panel
             GroupBox("Host Mac 연결") {
                 VStack(alignment: .leading, spacing: 12) {
@@ -297,8 +342,8 @@ private struct ClientDashboardView: View {
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 80)
 
-                        if case .ready = controller.connectionState {
-                            Button("연결 해제") {
+                        if controller.isSessionActive {
+                            Button("연결 중지") {
                                 controller.disconnect()
                             }
                             .buttonStyle(.borderedProminent)
@@ -308,6 +353,7 @@ private struct ClientDashboardView: View {
                                 controller.connectManual()
                             }
                             .buttonStyle(.borderedProminent)
+                            .disabled(isHostRunning)
                         }
                     }
 
@@ -326,6 +372,7 @@ private struct ClientDashboardView: View {
                                         controller.connect(to: peer)
                                     }
                                     .buttonStyle(.borderedProminent)
+                                    .disabled(isHostRunning || controller.isSessionActive)
                                 }
                                 .padding(6)
                                 .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))

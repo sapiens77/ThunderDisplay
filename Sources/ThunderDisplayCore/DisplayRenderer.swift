@@ -12,11 +12,16 @@ import os
 public enum TDPhysicalDisplayScanner {
     public static func currentMonitorSpecs() -> [TDMonitorSpec] {
         var specs: [TDMonitorSpec] = []
-        for (idx, screen) in NSScreen.screens.enumerated() {
+        for screen in NSScreen.screens {
             guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
                 continue
             }
             let displayID = CGDirectDisplayID(num.uint32Value)
+            // Never report ThunderDisplay's own virtual displays (vendorID "TD" = 0x5444) as physical monitors.
+            if CGDisplayVendorNumber(displayID) == 0x5444 {
+                continue
+            }
+            let idx = specs.count
             let scale = Double(screen.backingScaleFactor)
             let logicalW = Int(screen.frame.width.rounded())
             let logicalH = Int(screen.frame.height.rounded())

@@ -965,6 +965,12 @@ public final class TDClientController {
     public var overlaysVisible: Bool = true
 
     public var connectionState: TDConnectionState = .idle
+    public var isReconnecting: Bool = false
+    public var isSessionActive: Bool {
+        if isReconnecting { return true }
+        if case .idle = connectionState { return false }
+        return true
+    }
     public var statusMessage: String = "Host 검색 중..."
     public var connectedHostName: String? = nil
     public var rxMbps: Double = 0
@@ -1078,6 +1084,12 @@ public final class TDClientController {
     }
 
     public func connect(to peer: TDDiscoveredPeer) {
+        if TDNetworkInterfaceScanner.isSelfAddress(peer.name) {
+            let msg = "⚠️ 자기 자신(\(peer.name))에는 Display Hub로 연결할 수 없습니다."
+            statusMessage = msg
+            appendLog(msg)
+            return
+        }
         userInitiatedDisconnect = false
         let target = ConnectionTarget.endpoint(peer.endpoint, peer.name)
         connect(target: target)
@@ -1089,6 +1101,12 @@ public final class TDClientController {
             appendLog("Host의 IP 주소(예: 10.99.40.1 또는 169.254.x.x)를 입력해 주세요.")
             return
         }
+        if TDNetworkInterfaceScanner.isSelfAddress(trimmed) {
+            let msg = "⚠️ 자기 자신(\(trimmed))에는 연결할 수 없습니다! 반대편 Host Mac의 IP를 입력해 주세요."
+            statusMessage = msg
+            appendLog(msg)
+            return
+        }
         userInitiatedDisconnect = false
         let target = ConnectionTarget.hostPort(trimmed, port)
         connect(target: target)
@@ -1096,6 +1114,7 @@ public final class TDClientController {
 
     public func disconnect() {
         userInitiatedDisconnect = true
+        isReconnecting = false
         reconnectTask?.cancel()
         reconnectTask = nil
         teardownConnectionsAndWindows()
@@ -1125,6 +1144,7 @@ public final class TDClientController {
     }
 
     private func connect(target: ConnectionTarget) {
+        isReconnecting = false
         reconnectTask?.cancel()
         reconnectTask = nil
         teardownConnectionsAndWindows()
@@ -1206,12 +1226,17 @@ public final class TDClientController {
     }
 
     private func scheduleAutoReconnectIfNeeded() {
-        guard autoReconnectEnabled, !userInitiatedDisconnect, let target = lastTarget else { return }
+        guard autoReconnectEnabled, !userInitiatedDisconnect, let target = lastTarget else {
+            isReconnecting = false
+            return
+        }
         reconnectTask?.cancel()
+        isReconnecting = true
         statusMessage = "2초 후 자동 재연결 대기 중..."
         reconnectTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard let self, !Task.isCancelled, !self.userInitiatedDisconnect else { return }
+            self.isReconnecting = false
             self.appendLog("자동 재연결 시도: \(target.label)")
             self.connect(target: target)
         }

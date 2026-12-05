@@ -4,6 +4,18 @@ All notable changes to **ThunderDisplay** from initial concept through the lates
 
 ---
 
+## [0.4.5] — 2026-12-05 — Self-Connection Loop Guard & Mode Mutual Exclusion
+- **Self-Connection Loopback Guard (`NetworkInterfaces.swift`, `SessionControllers.swift`)**:
+  - Added `TDNetworkInterfaceScanner.isSelfAddress(_:)` to hard-block Display Hub connections targeting loopback (`127.0.0.1`, `localhost`, `::1`), the local Mac's own active IPv4 interfaces (e.g. `10.99.40.1`), or the local Mac's own Bonjour hostname — preventing infinite self-connect / reconnect storms.
+- **Host ↔ Display Hub UI Mutual Exclusion (`ContentView.swift`)**:
+  - Displays clear safety warning banners and locks conflicting Connect / Start Server buttons whenever the opposite role is already active on the same Mac.
+  - Exposes the red **"Stop / Disconnect" (`연결 중지`)** button immediately during `.connecting` and auto-reconnect wait states (not only after `.ready`).
+- **Virtual Display Scan Filter (`DisplayRenderer.swift`)**:
+  - Excludes ThunderDisplay's own `CGVirtualDisplay`s (`vendorID == 0x5444`) from `TDPhysicalDisplayScanner`, eliminating recursive virtual-display hot-plug loops.
+- **Tests**: 18/18 executed PASS (`testSelfAddressLoopbackGuard` added).
+
+---
+
 ## [0.4.4] — 2026-12-05 — Host Screen-Lock / Wake Auto-Recovery (Zero Window Jump)
 - **Host Capture Auto-Recovery (`TDHostRecoveryPolicy`, `SessionControllers.swift`, `ScreenCapturePipeline.swift`)**:
   - Fixed frozen extended monitors after Host Mac display sleep / screen lock → login unlock, where macOS WindowServer terminates active `ScreenCaptureKit` (`SCStream`) sessions.

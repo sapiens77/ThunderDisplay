@@ -74,4 +74,47 @@ public enum TDNetworkInterfaceScanner {
             return lhs.name < rhs.name
         }
     }
+
+    /// Returns true if `host` refers to this local Mac (loopback, own IPv4 interface, or own hostname),
+    /// preventing self-connection feedback loops when running dual-mode ThunderDisplay.
+    public static func isSelfAddress(
+        _ host: String,
+        localIPs: [String]? = nil,
+        localHostNames: [String]? = nil
+    ) -> Bool {
+        let normalized = host
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard !normalized.isEmpty else { return false }
+
+        if normalized == "localhost"
+            || normalized == "localhost.localdomain"
+            || normalized == "127.0.0.1"
+            || normalized.hasPrefix("127.")
+            || normalized == "::1"
+            || normalized == "0.0.0.0"
+        {
+            return true
+        }
+
+        let ips = (localIPs ?? activeIPv4Interfaces().map(\.address)).map { $0.lowercased() }
+        if ips.contains(normalized) {
+            return true
+        }
+
+        let names: [String]
+        if let localHostNames {
+            names = localHostNames
+        } else {
+            var collected: [String] = [ProcessInfo.processInfo.hostName]
+            if let localized = Host.current().localizedName {
+                collected.append(localized)
+                collected.append("\(localized).local")
+            }
+            names = collected
+        }
+        let loweredNames = Set(names.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        return loweredNames.contains(normalized)
+    }
 }

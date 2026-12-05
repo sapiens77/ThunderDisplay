@@ -2,7 +2,7 @@
 
 **Turn a spare Mac into a multi-monitor 40Gbps Thunderbolt Display Hub — bypass Apple Silicon external display limits and run 5–6+ monitors as a single native macOS desktop.**
 
-[한국어 문서 (Korean)](README.ko.md)
+[한국어 문서 (Korean)](README.ko.md) · [Full Changelog (v0.0.1 → v0.4.1)](CHANGELOG.md)
 
 ![Platform](https://img.shields.io/badge/platform-macOS%2015%2B%20(Apple%20Silicon)-black?logo=apple)
 ![Swift](https://img.shields.io/badge/Swift-6.0-orange?logo=swift)

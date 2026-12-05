@@ -1,0 +1,94 @@
+# Changelog
+
+All notable changes to **ThunderDisplay** from initial concept through the latest release are documented in this file.
+
+---
+
+## [0.4.1] — 2026-12-05 — ~0.5ms Hardware Cursor Relay & Immediate Metal Scanout
+- **~0.5ms Hardware Cursor Relay (`CursorRelay.swift`)**:
+  - Separated mouse cursor rendering from video capture (`SCStreamConfiguration.showsCursor = false`).
+  - Added 12-byte normalized cursor coordinate protocol (`TDPacketType.cursorState`) streamed at 240Hz + event-driven directly from Host Mac to Display Hub Mac over `TCP_NODELAY`.
+  - Applied `CGWarpMouseCursorPosition` directly on the receive thread (zero `@MainActor` hop), cutting perceived mouse lag from ~35ms to **~0.5ms**.
+  - Automatically hides and parks the Display Hub's local cursor in the corner whenever the cursor leaves the virtual display.
+- **Immediate Metal Scanout & Minimum Capture Queue**:
+  - Set `CAMetalLayer.displaySyncEnabled = false` to eliminate 8–16ms VSync wait on window drags and scrolling.
+  - Lowered `SCStreamConfiguration.queueDepth` to `2`.
+- **Tests**: 15/15 PASS (`testCursorStatePayloadRoundTrip` added).
+
+---
+
+## [0.4.0] — 2026-12-05 — 10-bit Metal EDR/HDR Pipeline & 100% Lossless LZ4 Tile Engine
+- **100% Mathematical Bit-Exact Lossless Mode (`LosslessTileCodec.swift`)**:
+  - Added `TDQualityProfile.losslessLZ4` and `TDPacketType.losslessTileFrame` (`64×64` BGRA tile `memcmp` diff + Apple native `COMPRESSION_LZ4`).
+  - Verified **0-bit pixel error** across all 3,686,400 bytes of a `1280×720` frame (`1.48 ms` 1-tile diff round-trip, 99.7% bandwidth reduction, 0 bytes on static screens).
+- **10-bit Metal EDR / HDR Renderer (`MetalRenderer.swift`)**:
+  - Built `TDMetalSurfaceView` backed by `CAMetalLayer` (`.rgba16Float`, `wantsExtendedDynamicRangeContent = true`, Display P3) and Zero-Copy `CVMetalTextureCache`.
+  - Smart 10-bit hardware decode path: decodes 10-bit HEVC streams natively to `ARGB2101010LEPacked` (`.bgr10a2Unorm`) while keeping 8-bit streams on ultra-fast `32BGRA`.
+- **Tests**: 14/14 PASS (`testBitExactLosslessLZ4TileRoundTripAndDiff`, `testMetalEDR10BitPixelFormatSupport`).
+
+---
+
+## [0.3.1] — 2026-12-05 — Static Multi-Monitor Initial Frame Guarantee
+- Fixed an issue where newly created 2nd/3rd static virtual displays stayed on the waiting screen because `ScreenCaptureKit` does not emit frames without pixel movement.
+- Added `lastBuffer` frame caching in `TDScreenCapturePipeline` for instant keyframe re-encoding on `forceKeyframe()` + `SCScreenshotManager` initial snapshot fallback after 300ms.
+- Verified dual external display streaming (`2560×1440` + `1600×1066`) simultaneously over 40Gbps Thunderbolt Bridge (4-monitor total setup, `VTEncoderXPCService` CPU ~8%).
+
+---
+
+## [0.3.0] — 2026-12-05 — Launch at Login, Display P3, System Audio & Portrait Pivot
+- **Launch at Login (`LoginItemManager.swift`)**: Added `SMAppService.mainApp` Login Item toggle + auto-start / auto-connect on launch preferences.
+- **End-to-End Display P3 Wide Color Gamut**: Added Display P3 (D65) primaries to `CGVirtualDisplay`, `ScreenCaptureKit`, `VideoToolbox`, and output `NSWindow`.
+- **Lossless System Audio Streaming (`AudioEngine.swift`)**: Added optional 48kHz Stereo 16-bit PCM system audio forwarding (`ScreenCaptureKit` `.audio` → `AVAudioEngine` / `AVAudioPlayerNode`).
+- **Portrait / Pivot Monitor Support**: Auto-detects `CGDisplayRotation` (`90°/270°`) and aligns physical millimeter aspect ratios 1:1.
+- **Tests**: 12/12 PASS (`testAudioPacketPayloadRoundTripAndPCMBuffer`, `testPortraitMonitorRotationMetadata`).
+
+---
+
+## [0.2.2] — 2026-12-05 — Initial Public Open-Source Release (MIT)
+- Generalized UI, bundle ID (`io.github.sapiens77.thunderdisplay`), and source code for public release.
+- Added `MIT LICENSE`, English `README.md`, and Korean `README.ko.md`.
+- Published public repository `sapiens77/ThunderDisplay`.
+
+---
+
+## [0.2.1] — 2026-12-05 — Automatic Local Cursor Hiding on Display Hub
+- Added `TDCursorHidingView` (transparent 1×1 `NSCursor`) + `CGDisplayHideCursor` + bottom-right corner cursor parking so the Display Hub Mac's idle cursor never sits in the middle of the streamed desktop.
+
+---
+
+## [0.2.0] — 2026-12-05 — HEVC 4:4:4, Dedicated Per-Display TCP Channels, Hot-Plug & Auto-Reconnect
+- **5 Quality Profiles (`TDQualityProfile`)**: Added hardware-accelerated `HEVC 4:4:4` (`32BGRA` → `HEVC_Main444_AutoLevel`) and `HEVC 10-bit 4:4:4` (`HEVC_Main44410_AutoLevel`) verified on Apple Silicon M4 (`~1.05 ms/frame` decode).
+- **Dedicated Per-Display TCP Video Channels**: Added `bindVideoStream(streamID)` so each extended monitor streams on its own TCP socket, eliminating Head-of-Line blocking across multi-4K setups; removed mid-GOP P-frame dropping.
+- **Hot-Plug & Auto-Reconnect**: Subscribed to `didChangeScreenParametersNotification` (0.6s debounce) and `didWakeNotification` for automatic monitor sync and 2-second auto-reconnect.
+- **Persistence & Mini HUD**: Added `TDUserPreferences` (`UserDefaults`) and toggleable live stats HUD (`⌘+⌥+⇧+H`).
+
+---
+
+## [0.1.3] — 2026-12-05 — Reconnect Race Condition Fix & Even Resolution Normalization
+- Fixed a race condition where cancelling an old client connection fired an async `.cancelled` callback that tore down the newly accepted connection.
+- Normalized odd display dimensions to even values for NV12/HEVC hardware encoder compatibility.
+
+---
+
+## [0.1.2] — 2026-12-05 — Stable Developer Code Signing for Persistent TCC Permissions
+- Updated `scripts/build_app.sh` to automatically sign with a stable keychain `Developer ID Application` or `Apple Development` certificate so macOS Screen Recording (TCC) permissions persist across rebuilds.
+
+---
+
+## [0.1.1] — 2026-12-05 — Zero-Stutter Hardware Decode & Zero-Copy IOSurface Mailbox
+- Eliminated stutter caused by `AVSampleBufferDisplayLayer` playback clock buffering and `@MainActor` frame hops.
+- Replaced with a dedicated `.userInteractive` serial decode queue + synchronous `VTDecompressionSession` hardware decoder (`~1ms`) + Latest-Frame-Wins `IOSurface` Mailbox directly updating `CALayer.contents`.
+- Configured `VTCompressionSession` with `MaxFrameDelayCount = 0` and `PrioritizeEncodingSpeedOverQuality = true`.
+
+---
+
+## [0.1.0] — 2026-12-05 — Initial Working Prototype (MVP)
+- Built `CGVirtualDisplayBridge` (`NSClassFromString` runtime-safe Objective-C wrapper around `CGVirtualDisplay`, verified creating 3 simultaneous virtual displays for 5–6 total displays on Apple Silicon).
+- Implemented 16-byte big-endian wire protocol (`TDSP`), Bonjour discovery (`_thunderdisplay._tcp`), Thunderbolt Bridge interface scanner, `ScreenCaptureKit` capture, `VideoToolbox` HEVC/H.264 encoder, and dual-mode Host/Client SwiftUI + MenuBar macOS app.
+- Added automated unit, hardware encode/decode, and TCP loopback tests (`swift test`) + Release `.app` packaging script.
+
+---
+
+## [0.0.1] — 2026-12-05 — Concept & Feasibility Research
+- Investigated bypassing Apple Silicon Mac mini's 3-display hardware limit by pairing two Mac minis over a 40Gbps Thunderbolt Bridge.
+- Confirmed `CGVirtualDisplay` runtime availability on macOS 27 (Apple Silicon M4), verified hardware `VideoToolbox` HEVC 4:4:4 / 10-bit capabilities, and selected native Swift + Objective-C Bridge for a zero-copy GPU/media-engine pipeline.

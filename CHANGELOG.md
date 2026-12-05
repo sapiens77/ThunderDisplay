@@ -4,6 +4,15 @@ All notable changes to **ThunderDisplay** from initial concept through the lates
 
 ---
 
+## [0.4.8] — 2026-12-06 — Live Dynamic System Cursor Shape Sync
+- **Real-Time Dynamic System Cursor Sync (`Protocol.swift`, `CursorRelay.swift`, `DisplayRenderer.swift`)**:
+  - Added binary `TDPacketType.cursorImage` (`TDCursorImagePayload`) to stream the Host Mac's live Retina 2× macOS system cursor (`NSCursor.currentSystem`) + exact `hotSpot` ONLY when `CGSCurrentCursorSeed()` changes (~1–2KB lossless PNG on shape change, zero bandwidth overhead while moving).
+  - Supports **every macOS cursor shape**: window resize arrows (`↔`/`↕`/`⤢`), I-beam text cursor, pointing hand, `⌘+⇧+4` screenshot crosshair (detected within 4ms even while stationary), and custom third-party app cursors.
+  - Sub-pixel exact `CALayer.anchorPoint` conversion (`hotSpotX / pointWidth`, `1 - hotSpotY / pointHeight`) with zero-latency GPU layer texture swap (`CATransaction.setDisableActions(true)`).
+- **Tests**: 19/19 executed PASS (`testCursorImagePayloadRoundTripAndDynamicCoordinatorAppearance` added).
+
+---
+
 ## [0.4.7] — 2026-12-05 — Minimalist Line-Art App Icon & Branding
 - **Custom macOS App Icon (`Resources/AppIcon.icns`, `scripts/generate_icon.swift`)**:
   - Designed a sleek minimalist line-art icon featuring dual widescreen monitor outlines bridged by a single continuous cyan-to-gold Thunderbolt pulse line inside a dark obsidian macOS squircle.

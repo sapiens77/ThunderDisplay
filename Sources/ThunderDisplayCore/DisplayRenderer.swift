@@ -273,6 +273,7 @@ private final class TDCursorHidingView: NSView {
 @MainActor
 private final class TDRemoteCursorOverlayView: NSView {
     private let cursorLayer = CALayer()
+    private var lastAppliedSeed: UInt32? = nil
 
     init(frame: NSRect, backingScale: CGFloat) {
         super.init(frame: frame)
@@ -290,7 +291,9 @@ private final class TDRemoteCursorOverlayView: NSView {
             "position": NSNull(),
             "hidden": NSNull(),
             "bounds": NSNull(),
-            "contents": NSNull()
+            "anchorPoint": NSNull(),
+            "contents": NSNull(),
+            "contentsScale": NSNull()
         ]
         layer?.addSublayer(cursorLayer)
     }
@@ -304,10 +307,17 @@ private final class TDRemoteCursorOverlayView: NSView {
         nil
     }
 
-    func update(visible: Bool, normalizedX: Double, normalizedY: Double) {
+    func update(visible: Bool, normalizedX: Double, normalizedY: Double, appearance: TDRemoteCursorAppearance?) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if visible {
+            if let appearance, appearance.seed != lastAppliedSeed {
+                cursorLayer.bounds = CGRect(x: 0, y: 0, width: appearance.pointWidth, height: appearance.pointHeight)
+                cursorLayer.anchorPoint = appearance.layerAnchorPoint
+                cursorLayer.contentsScale = appearance.contentsScale
+                cursorLayer.contents = appearance.cgImage
+                lastAppliedSeed = appearance.seed
+            }
             let cx = min(1.0, max(0.0, normalizedX))
             let cy = min(1.0, max(0.0, normalizedY))
             let px = CGFloat(cx) * bounds.width
@@ -499,8 +509,18 @@ public final class TDDisplayRenderWindow {
     }
 
     /// Updates the GPU-composited cursor overlay layer with zero Metal redraw and zero CoreAnimation lag.
-    public func updateRemoteCursor(visible: Bool, normalizedX: Double, normalizedY: Double) {
-        cursorOverlayView.update(visible: visible, normalizedX: normalizedX, normalizedY: normalizedY)
+    public func updateRemoteCursor(
+        visible: Bool,
+        normalizedX: Double,
+        normalizedY: Double,
+        appearance: TDRemoteCursorAppearance? = nil
+    ) {
+        cursorOverlayView.update(
+            visible: visible,
+            normalizedX: normalizedX,
+            normalizedY: normalizedY,
+            appearance: appearance
+        )
     }
 
     public func show() {

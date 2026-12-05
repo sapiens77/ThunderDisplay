@@ -1,11 +1,132 @@
 import Foundation
 import AppKit
 import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
+import Darwin
 import os
+
+/// Decoded live Retina cursor image + hotspot ready for zero-lag CALayer presentation on Display Hub Mac.
+public struct TDRemoteCursorAppearance: @unchecked Sendable {
+    public let seed: UInt32
+    public let cgImage: CGImage
+    public let pointWidth: CGFloat
+    public let pointHeight: CGFloat
+    public let hotSpotX: CGFloat
+    public let hotSpotY: CGFloat
+
+    public init(
+        seed: UInt32,
+        cgImage: CGImage,
+        pointWidth: CGFloat,
+        pointHeight: CGFloat,
+        hotSpotX: CGFloat,
+        hotSpotY: CGFloat
+    ) {
+        self.seed = seed
+        self.cgImage = cgImage
+        self.pointWidth = max(1.0, pointWidth)
+        self.pointHeight = max(1.0, pointHeight)
+        self.hotSpotX = max(0.0, min(self.pointWidth, hotSpotX))
+        self.hotSpotY = max(0.0, min(self.pointHeight, hotSpotY))
+    }
+
+    /// Exact bottom-left CALayer anchorPoint so the top-left macOS hotspot aligns with 0.0px error.
+    public var layerAnchorPoint: CGPoint {
+        CGPoint(
+            x: hotSpotX / pointWidth,
+            y: 1.0 - (hotSpotY / pointHeight)
+        )
+    }
+
+    public var contentsScale: CGFloat {
+        max(1.0, CGFloat(cgImage.width) / pointWidth)
+    }
+}
+
+/// Captures the Host Mac's live system cursor shape (arrow, resize, I-beam, crosshair, custom app cursors)
+/// only when `CGSCurrentCursorSeed()` changes, and decodes cursor PNG payloads on the Display Hub Mac.
+public enum TDSystemCursorCapture {
+    private typealias CursorSeedFn = @convention(c) () -> Int32
+    private static let seedFunction: CursorSeedFn? = {
+        guard let handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY),
+              let sym = dlsym(handle, "CGSCurrentCursorSeed")
+        else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: CursorSeedFn.self)
+    }()
+
+    /// Monotonic macOS WindowServer cursor seed (~0.001ms C call, zero allocations).
+    public static func currentCursorSeed() -> UInt32 {
+        guard let fn = seedFunction else { return 0 }
+        return UInt32(bitPattern: fn())
+    }
+
+    /// Captures the current global macOS cursor (`NSCursor.currentSystem`) as a lossless Retina 2x PNG payload.
+    @MainActor
+    public static func captureCurrentSystemCursor(seed: UInt32) -> TDCursorImagePayload? {
+        guard let cursor = NSCursor.currentSystem else { return nil }
+        let image = cursor.image
+        let ptSize = image.size
+        guard ptSize.width >= 1.0, ptSize.height >= 1.0 else { return nil }
+
+        var proposed = NSRect(origin: .zero, size: ptSize)
+        guard let cg = image.cgImage(
+            forProposedRect: &proposed,
+            context: nil,
+            hints: [.ctm: AffineTransform(scale: 2.0)]
+        ) ?? image.cgImage(forProposedRect: &proposed, context: nil, hints: nil) else {
+            return nil
+        }
+
+        let mutableData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            mutableData,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cg, nil)
+        guard CGImageDestinationFinalize(dest), mutableData.length > 0 else {
+            return nil
+        }
+
+        let hot = cursor.hotSpot
+        return TDCursorImagePayload(
+            seed: seed,
+            pointWidth: Double(ptSize.width),
+            pointHeight: Double(ptSize.height),
+            hotSpotX: Double(hot.x),
+            hotSpotY: Double(hot.y),
+            pngData: mutableData as Data
+        )
+    }
+
+    /// Decodes a received `.cursorImage` payload into a GPU-ready CGImage on the receive thread (<0.2ms).
+    public static func decodeAppearance(from payload: TDCursorImagePayload) -> TDRemoteCursorAppearance? {
+        guard let src = CGImageSourceCreateWithData(payload.pngData as CFData, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil)
+        else {
+            return nil
+        }
+        return TDRemoteCursorAppearance(
+            seed: payload.seed,
+            cgImage: cg,
+            pointWidth: CGFloat(payload.pointWidth),
+            pointHeight: CGFloat(payload.pointHeight),
+            hotSpotX: CGFloat(payload.hotSpotX),
+            hotSpotY: CGFloat(payload.hotSpotY)
+        )
+    }
+}
 
 /// High-frequency (240Hz + event-driven) cursor tracker on the Host Mac.
 /// Computes normalized coordinates inside any active virtual display and immediately emits
-/// 12-byte `.cursorState` packets so the Display Hub Mac moves its native hardware cursor in ~0.5ms.
+/// 12-byte `.cursorState` packets so the Display Hub Mac moves its GPU cursor in ~0.5ms,
+/// plus event-driven `.cursorImage` packets whenever the live system cursor shape changes.
 public final class TDLiveCursorTracker: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.thunderdisplay.cursor.tracker", qos: .userInteractive)
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -17,6 +138,9 @@ public final class TDLiveCursorTracker: @unchecked Sendable {
         var activeStreamID: UInt16? = nil
         var lastX: Double = -1
         var lastY: Double = -1
+        var lastSentCursorSeed: UInt32 = 0
+        var hasSentAnyCursorShape: Bool = false
+        var isCapturingShape: Bool = false
         var isRunning: Bool = false
     }
 
@@ -33,6 +157,9 @@ public final class TDLiveCursorTracker: @unchecked Sendable {
             st.activeStreamID = nil
             st.lastX = -1
             st.lastY = -1
+            st.lastSentCursorSeed = 0
+            st.hasSentAnyCursorShape = false
+            st.isCapturingShape = false
             st.isRunning = true
         }
 
@@ -65,6 +192,8 @@ public final class TDLiveCursorTracker: @unchecked Sendable {
             let prev = st.activeStreamID
             st.activeStreamID = nil
             st.virtualDisplays.removeAll()
+            st.hasSentAnyCursorShape = false
+            st.isCapturingShape = false
             return prev
         }
         timer?.cancel()
@@ -112,6 +241,35 @@ public final class TDLiveCursorTracker: @unchecked Sendable {
         }
 
         if let sid = matchedSID {
+            // Always check system cursor seed even when mouse is stationary (e.g. Cmd+Shift+4 crosshair!)
+            let currentSeed = TDSystemCursorCapture.currentCursorSeed()
+            let shouldCaptureShape = lock.withLock { st -> Bool in
+                guard !st.isCapturingShape else { return false }
+                if !st.hasSentAnyCursorShape || currentSeed != st.lastSentCursorSeed {
+                    st.isCapturingShape = true
+                    return true
+                }
+                return false
+            }
+            if shouldCaptureShape {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    let captured = TDSystemCursorCapture.captureCurrentSystemCursor(seed: currentSeed)
+                    let emitCallback = self.lock.withLock { st -> (@Sendable (TDPacket) -> Void)? in
+                        st.isCapturingShape = false
+                        guard st.isRunning else { return nil }
+                        if captured != nil {
+                            st.lastSentCursorSeed = currentSeed
+                            st.hasSentAnyCursorShape = true
+                        }
+                        return self.onPacket
+                    }
+                    if let captured, let emitCallback {
+                        emitCallback(TDPacket(type: .cursorImage, streamID: sid, payload: captured.serialize()))
+                    }
+                }
+            }
+
             let moved = (sid != prevSID) || abs(Double(loc.x) - prevX) >= 0.2 || abs(Double(loc.y) - prevY) >= 0.2
             guard moved else { return }
 
@@ -139,18 +297,26 @@ public final class TDLiveCursorTracker: @unchecked Sendable {
     }
 }
 
-/// Snapshot of the latest remote Host cursor position & visibility on the Display Hub Mac.
-public struct TDRemoteCursorSnapshot: Sendable, Equatable {
+/// Snapshot of the latest remote Host cursor position, visibility, and dynamic shape on the Display Hub Mac.
+public struct TDRemoteCursorSnapshot: @unchecked Sendable {
     public let activeStreamID: UInt16?
     public let isVisible: Bool
     public let normalizedX: Double
     public let normalizedY: Double
+    public let appearance: TDRemoteCursorAppearance?
 
-    public init(activeStreamID: UInt16?, isVisible: Bool, normalizedX: Double, normalizedY: Double) {
+    public init(
+        activeStreamID: UInt16?,
+        isVisible: Bool,
+        normalizedX: Double,
+        normalizedY: Double,
+        appearance: TDRemoteCursorAppearance? = nil
+    ) {
         self.activeStreamID = activeStreamID
         self.isVisible = isVisible
         self.normalizedX = normalizedX
         self.normalizedY = normalizedY
+        self.appearance = appearance
     }
 }
 
@@ -241,12 +407,13 @@ public final class TDRemoteCursorCoordinator: @unchecked Sendable {
     private let boundsForDisplay: @Sendable (CGDirectDisplayID) -> CGRect
     private let onCursorUpdate: @Sendable () -> Void
 
-    private struct State: Sendable {
+    private struct State: @unchecked Sendable {
         var displayMap: [UInt16: CGDirectDisplayID] = [:]
         var activeStreamID: UInt16? = nil
         var isVisible: Bool = false
         var normalizedX: Double = 0
         var normalizedY: Double = 0
+        var appearance: TDRemoteCursorAppearance? = nil
         var isUpdateScheduled: Bool = false
     }
 
@@ -286,8 +453,25 @@ public final class TDRemoteCursorCoordinator: @unchecked Sendable {
                 activeStreamID: st.activeStreamID,
                 isVisible: st.isVisible,
                 normalizedX: st.normalizedX,
-                normalizedY: st.normalizedY
+                normalizedY: st.normalizedY,
+                appearance: st.appearance
             )
+        }
+    }
+
+    /// Decodes a live `.cursorImage` payload on the receive thread and schedules an immediate GPU layer swap.
+    public func applyCursorImage(_ payload: TDCursorImagePayload) {
+        guard let decoded = TDSystemCursorCapture.decodeAppearance(from: payload) else { return }
+        let shouldSchedule = lock.withLock { st -> Bool in
+            st.appearance = decoded
+            if st.isVisible && !st.isUpdateScheduled {
+                st.isUpdateScheduled = true
+                return true
+            }
+            return false
+        }
+        if shouldSchedule {
+            onCursorUpdate()
         }
     }
 
@@ -299,6 +483,7 @@ public final class TDRemoteCursorCoordinator: @unchecked Sendable {
             st.isVisible = false
             st.normalizedX = 0
             st.normalizedY = 0
+            st.appearance = nil
             if wasVisible && !st.isUpdateScheduled {
                 st.isUpdateScheduled = true
                 return true

@@ -1074,7 +1074,8 @@ public final class TDClientController {
                     win.updateRemoteCursor(
                         visible: showOnThisWindow,
                         normalizedX: snap.normalizedX,
-                        normalizedY: snap.normalizedY
+                        normalizedY: snap.normalizedY,
+                        appearance: snap.appearance
                     )
                 }
             }
@@ -1260,6 +1261,10 @@ public final class TDClientController {
             case .cursorState:
                 if let cursor = try? TDCursorStatePayload.deserialize(from: packet.payload) {
                     cursorCoord.apply(streamID: packet.header.streamID, state: cursor)
+                }
+            case .cursorImage:
+                if let imgPayload = try? TDCursorImagePayload.deserialize(from: packet.payload) {
+                    cursorCoord.applyCursorImage(imgPayload)
                 }
             default:
                 Task { @MainActor in

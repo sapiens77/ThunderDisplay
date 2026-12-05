@@ -9,6 +9,7 @@ public enum TDPacketType: UInt8, Sendable, Equatable {
     case audioFrame = 6
     case losslessTileFrame = 7
     case cursorState = 8
+    case cursorImage = 9
 }
 
 public struct TDFrameFlags: OptionSet, Sendable, Equatable {
@@ -418,6 +419,74 @@ public struct TDCursorStatePayload: Sendable, Equatable {
         let nx = Double(data.readBigEndianUInt32(at: 2)) / Self.scale
         let ny = Double(data.readBigEndianUInt32(at: 6)) / Self.scale
         return TDCursorStatePayload(visible: visible, style: style, normalizedX: nx, normalizedY: ny)
+    }
+}
+
+/// Event-driven Retina cursor image payload sent only when the Host Mac's system cursor shape changes
+/// (e.g. arrow -> window resize -> I-beam -> screenshot crosshair).
+/// Layout: [seed:4B][pointW*100:4B][pointH*100:4B][hotX*100:4B][hotY*100:4B][pngLen:4B][pngData]
+public struct TDCursorImagePayload: Sendable, Equatable {
+    public static let headerByteSize = 24
+    private static let coordScale: Double = 100.0
+
+    public let seed: UInt32
+    public let pointWidth: Double
+    public let pointHeight: Double
+    public let hotSpotX: Double
+    public let hotSpotY: Double
+    public let pngData: Data
+
+    public init(
+        seed: UInt32,
+        pointWidth: Double,
+        pointHeight: Double,
+        hotSpotX: Double,
+        hotSpotY: Double,
+        pngData: Data
+    ) {
+        self.seed = seed
+        self.pointWidth = max(1.0, pointWidth)
+        self.pointHeight = max(1.0, pointHeight)
+        self.hotSpotX = max(0.0, min(self.pointWidth, hotSpotX))
+        self.hotSpotY = max(0.0, min(self.pointHeight, hotSpotY))
+        self.pngData = pngData
+    }
+
+    public func serialize() -> Data {
+        var data = Data(capacity: Self.headerByteSize + pngData.count)
+        data.appendBigEndian(seed)
+        data.appendBigEndian(UInt32((pointWidth * Self.coordScale).rounded()))
+        data.appendBigEndian(UInt32((pointHeight * Self.coordScale).rounded()))
+        data.appendBigEndian(UInt32((hotSpotX * Self.coordScale).rounded()))
+        data.appendBigEndian(UInt32((hotSpotY * Self.coordScale).rounded()))
+        data.appendBigEndian(UInt32(pngData.count))
+        data.append(pngData)
+        return data
+    }
+
+    public static func deserialize(from data: Data) throws -> TDCursorImagePayload {
+        guard data.count >= Self.headerByteSize else {
+            throw TDProtocolError.invalidVideoFormatPayload
+        }
+        let seed = data.readBigEndianUInt32(at: 0)
+        let pw = Double(data.readBigEndianUInt32(at: 4)) / Self.coordScale
+        let ph = Double(data.readBigEndianUInt32(at: 8)) / Self.coordScale
+        let hx = Double(data.readBigEndianUInt32(at: 12)) / Self.coordScale
+        let hy = Double(data.readBigEndianUInt32(at: 16)) / Self.coordScale
+        let pngLen = Int(data.readBigEndianUInt32(at: 20))
+        guard pngLen > 0, Self.headerByteSize + pngLen <= data.count else {
+            throw TDProtocolError.invalidVideoFormatPayload
+        }
+        let start = data.startIndex + Self.headerByteSize
+        let png = Data(data[start..<(start + pngLen)])
+        return TDCursorImagePayload(
+            seed: seed,
+            pointWidth: pw,
+            pointHeight: ph,
+            hotSpotX: hx,
+            hotSpotY: hy,
+            pngData: png
+        )
     }
 }
 

@@ -2,13 +2,14 @@ import XCTest
 import CoreMedia
 import CoreVideo
 import Foundation
+import ImageIO
 import os
 @testable import ThunderDisplayCore
 
 final class ThunderDisplayCoreTests: XCTestCase {
 
     func testVersionMetadata() {
-        XCTAssertEqual(ThunderDisplayVersion.current, "0.4.7")
+        XCTAssertEqual(ThunderDisplayVersion.current, "0.4.8")
         XCTAssertEqual(ThunderDisplayVersion.protocolVersion, 1)
         XCTAssertEqual(ThunderDisplayVersion.bonjourServiceType, "_thunderdisplay._tcp")
         // Verify odd encoder dimensions are normalized to even for NV12/HEVC compatibility.
@@ -815,5 +816,56 @@ final class ThunderDisplayCoreTests: XCTestCase {
         XCTAssertFalse(TDNetworkInterfaceScanner.isSelfAddress("10.99.40.2", localIPs: fakeLocalIPs, localHostNames: fakeHostNames))
         XCTAssertFalse(TDNetworkInterfaceScanner.isSelfAddress("192.168.0.25", localIPs: fakeLocalIPs, localHostNames: fakeHostNames))
         XCTAssertFalse(TDNetworkInterfaceScanner.isSelfAddress("Display-Hub.local", localIPs: fakeLocalIPs, localHostNames: fakeHostNames))
+    }
+
+    func testCursorImagePayloadRoundTripAndDynamicCoordinatorAppearance() throws {
+        // Generate a real 2x PNG from our vector cursor sprite to test full wire round-trip + PNG decode
+        guard let cg = TDRemoteCursorSprite.makeArrowCursorImage(scale: 2.0) else {
+            XCTFail("Failed to synthesize test cursor CGImage")
+            return
+        }
+        let pngBuf = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(pngBuf, "public.png" as CFString, 1, nil) else {
+            XCTFail("Failed to create PNG destination")
+            return
+        }
+        CGImageDestinationAddImage(dest, cg, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+
+        let payload = TDCursorImagePayload(
+            seed: 42_007,
+            pointWidth: 32.0,
+            pointHeight: 32.0,
+            hotSpotX: 16.0,
+            hotSpotY: 16.0,
+            pngData: pngBuf as Data
+        )
+        let wire = payload.serialize()
+        let decoded = try TDCursorImagePayload.deserialize(from: wire)
+        XCTAssertEqual(decoded.seed, 42_007)
+        XCTAssertEqual(decoded.pointWidth, 32.0, accuracy: 0.02)
+        XCTAssertEqual(decoded.pointHeight, 32.0, accuracy: 0.02)
+        XCTAssertEqual(decoded.hotSpotX, 16.0, accuracy: 0.02)
+        XCTAssertEqual(decoded.hotSpotY, 16.0, accuracy: 0.02)
+        XCTAssertEqual(decoded.pngData, pngBuf as Data)
+
+        let updateCount = OSAllocatedUnfairLock(initialState: 0)
+        let coordinator = TDRemoteCursorCoordinator(onCursorUpdate: {
+            updateCount.withLock { $0 += 1 }
+        })
+        coordinator.updateDisplayMap([0: 101])
+        coordinator.apply(streamID: 0, state: TDCursorStatePayload(visible: true, normalizedX: 0.5, normalizedY: 0.5))
+        _ = coordinator.takeLatestSnapshot()
+
+        // Applying a new cursor image while visible must immediately trigger a GPU layer swap
+        coordinator.applyCursorImage(decoded)
+        XCTAssertEqual(updateCount.withLock { $0 }, 2)
+        let snap = coordinator.takeLatestSnapshot()
+        XCTAssertEqual(snap.appearance?.seed, 42_007)
+        XCTAssertEqual(snap.appearance?.cgImage.width, 56)
+        XCTAssertEqual(snap.appearance?.cgImage.height, 56)
+        // Crosshair hotspot (16, 16) in 32x32 -> exact (0.5, 0.5) CALayer anchorPoint!
+        XCTAssertEqual(snap.appearance?.layerAnchorPoint.x ?? -1, 0.5, accuracy: 0.001)
+        XCTAssertEqual(snap.appearance?.layerAnchorPoint.y ?? -1, 0.5, accuracy: 0.001)
     }
 }

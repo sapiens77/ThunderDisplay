@@ -6,6 +6,15 @@
 
 ---
 
+## 실사용 셋업 (Apple M4 맥미니 2대 · 40Gbps 썬더볼트 브릿지)
+
+| 듀얼 맥미니 M4 멀티 모니터 실사용 환경 | 확장 디스플레이 근접 촬영 (`HEVC 4:4:4` 칼선명 텍스트) |
+| :---: | :---: |
+| ![ThunderDisplay 멀티 모니터 실사용 셋업](docs/assets/desk-setup.jpg) | ![ThunderDisplay 확장 디스플레이 HEVC 4:4:4](docs/assets/extended-display-444.jpg) |
+| *울트라와이드 아래에 배치된 Host Mac mini M4 + Display Hub Mac mini M4 2대가 40Gbps 썬더볼트 케이블 1선으로 통합 데스크톱 구동 중* | *확장된 Display Hub 모니터의 실사 화면 — 크로마 서브샘플링 번짐 없는 선명한 한글/코드 가독성 및 ~0.5ms 하드웨어 커서 릴레이* |
+
+---
+
 ## 왜 ThunderDisplay인가?
 
 Apple Silicon 맥미니(M4 / M4 Pro)는 하드웨어 물리 외장 모니터가 **최대 3대**로 제한되어 있고, 외장 SSD와 보조 맥을 꽂으면 포트도 꽉 찹니다.

@@ -12,6 +12,15 @@
 
 ---
 
+## Real-World Setup (2× Apple M4 Mac mini · 40Gbps Thunderbolt Bridge)
+
+| Multi-Monitor Desk Setup (Dual Mac mini M4) | Extended Display Close-Up (`HEVC 4:4:4` Razor-Sharp Text) |
+| :---: | :---: |
+| ![ThunderDisplay Multi-Monitor Desk Setup](docs/assets/desk-setup.jpg) | ![ThunderDisplay Extended Display HEVC 4:4:4](docs/assets/extended-display-444.jpg) |
+| *Host Mac mini M4 + Display Hub Mac mini M4 stacked under the ultrawide, driving extended native macOS monitors over a single 40Gbps Thunderbolt cable* | *Zero chroma subsampling blur on the extended Display Hub monitor — crisp small CJK & code typography with ~0.5ms hardware cursor relay* |
+
+---
+
 ## Why ThunderDisplay?
 
 Apple Silicon Mac minis (M4 / M4 Pro) are limited to **3 physical external displays** — and once you plug in an external SSD and a second Mac, your ports are full.

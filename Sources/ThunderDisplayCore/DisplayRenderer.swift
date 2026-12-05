@@ -108,7 +108,8 @@ private struct SendablePixelBuffer: @unchecked Sendable {
 private final class TDDecodeMailbox: @unchecked Sendable {
     let streamID: UInt16
     private let decodeQueue: DispatchQueue
-    private let decoder = TDHardwareVideoDecoder()
+    private let decoder: TDHardwareVideoDecoder
+    private let losslessAssembler = TDLosslessTileAssembler()
     private let mailboxLock = OSAllocatedUnfairLock(initialState: MailboxState())
     private let onPresentReady: @Sendable () -> Void
     private let onNeedsKeyframe: @Sendable (UInt16) -> Void
@@ -122,10 +123,12 @@ private final class TDDecodeMailbox: @unchecked Sendable {
 
     init(
         streamID: UInt16,
+        prefer10BitOutput: Bool,
         onPresentReady: @escaping @Sendable () -> Void,
         onNeedsKeyframe: @escaping @Sendable (UInt16) -> Void
     ) {
         self.streamID = streamID
+        self.decoder = TDHardwareVideoDecoder(prefer10BitOutput: prefer10BitOutput)
         self.decodeQueue = DispatchQueue(
             label: "com.thunderdisplay.decode.stream.\(streamID)",
             qos: .userInteractive
@@ -180,6 +183,34 @@ private final class TDDecodeMailbox: @unchecked Sendable {
         }
     }
 
+    func enqueueLosslessTileFrame(_ packet: TDPacket) {
+        decodeQueue.async { [weak self] in
+            guard let self else { return }
+            let closed = self.mailboxLock.withLock { $0.isClosed }
+            guard !closed else { return }
+            do {
+                let assembled = try self.losslessAssembler.assemble(packet: packet)
+                let boxed = SendablePixelBuffer(value: assembled.pixelBuffer)
+                let shouldSchedule: Bool = self.mailboxLock.withLock { st in
+                    guard !st.isClosed else { return false }
+                    st.latestPixelBuffer = boxed
+                    st.decodedFrames += 1
+                    if !st.isPresentScheduled {
+                        st.isPresentScheduled = true
+                        return true
+                    }
+                    return false
+                }
+                if shouldSchedule {
+                    self.onPresentReady()
+                }
+            } catch {
+                self.losslessAssembler.reset()
+                self.onNeedsKeyframe(self.streamID)
+            }
+        }
+    }
+
     func takeLatestPixelBuffer() -> CVPixelBuffer? {
         let boxed = mailboxLock.withLock { st -> SendablePixelBuffer? in
             st.isPresentScheduled = false
@@ -196,6 +227,7 @@ private final class TDDecodeMailbox: @unchecked Sendable {
         }
         decodeQueue.async { [weak self] in
             self?.decoder.invalidate()
+            self?.losslessAssembler.reset()
         }
     }
 }
@@ -236,6 +268,7 @@ public final class TDDisplayRenderWindow {
 
     private let window: NSWindow
     private let containerView: TDCursorHidingView
+    private let metalView: TDMetalSurfaceView?
     private let videoLayer: CALayer
     private let statusLabel: NSTextField
     private let hudContainer: NSView
@@ -253,6 +286,7 @@ public final class TDDisplayRenderWindow {
         title: String,
         targetScreen: NSScreen?,
         fullscreenOverlay: Bool,
+        useMetalEDR: Bool = true,
         onNeedsKeyframe: (@Sendable (UInt16) -> Void)? = nil
     ) {
         self.streamID = streamID
@@ -313,6 +347,15 @@ public final class TDDisplayRenderWindow {
         ]
         containerView.layer?.addSublayer(layer)
 
+        let createdMetalView: TDMetalSurfaceView?
+        if useMetalEDR, let mv = TDMetalSurfaceView(frame: containerView.bounds, edrEnabled: true) {
+            mv.autoresizingMask = [.width, .height]
+            containerView.addSubview(mv)
+            createdMetalView = mv
+        } else {
+            createdMetalView = nil
+        }
+
         let label = NSTextField(labelWithString: "ThunderDisplay #\(streamID + 1) — Waiting for Host stream...\n(Toggle Overlay: ⌘+⌥+⇧+Esc  |  HUD: ⌘+⌥+⇧+H)")
         label.alignment = .center
         label.textColor = NSColor(white: 0.78, alpha: 1.0)
@@ -351,6 +394,7 @@ public final class TDDisplayRenderWindow {
         win.contentView = containerView
         self.window = win
         self.containerView = containerView
+        self.metalView = createdMetalView
         self.videoLayer = layer
         self.statusLabel = label
         self.hudContainer = hudBox
@@ -358,6 +402,7 @@ public final class TDDisplayRenderWindow {
 
         self.mailbox = TDDecodeMailbox(
             streamID: streamID,
+            prefer10BitOutput: createdMetalView != nil,
             onPresentReady: { [weak self] in
                 DispatchQueue.main.async { [weak self] in
                     self?.presentLatestSurface()
@@ -436,15 +481,25 @@ public final class TDDisplayRenderWindow {
         mailbox.enqueueFrame(packet)
     }
 
+    /// Safe to invoke directly on any background queue (bit-exact LZ4 lossless tile frame!).
+    public nonisolated func enqueueLosslessTileFrame(_ packet: TDPacket) {
+        mailbox.enqueueLosslessTileFrame(packet)
+    }
+
     private func presentLatestSurface() {
         guard let pixelBuffer = mailbox.takeLatestPixelBuffer() else { return }
-        guard let surfaceRef = CVPixelBufferGetIOSurface(pixelBuffer) else { return }
         retainedPixelBuffer = pixelBuffer
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        videoLayer.contents = surfaceRef.takeUnretainedValue()
-        CATransaction.commit()
+        var rendered = false
+        if let metalView {
+            rendered = metalView.render(pixelBuffer: pixelBuffer)
+        }
+        if !rendered, let surfaceRef = CVPixelBufferGetIOSurface(pixelBuffer) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            videoLayer.contents = surfaceRef.takeUnretainedValue()
+            CATransaction.commit()
+        }
 
         if !hasReceivedFirstFrame {
             hasReceivedFirstFrame = true

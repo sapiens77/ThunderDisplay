@@ -512,6 +512,8 @@ public final class TDHostController {
                             win.enqueueVideoFormat(pkt)
                         case .videoFrame:
                             win.enqueueVideoFrame(pkt)
+                        case .losslessTileFrame:
+                            win.enqueueLosslessTileFrame(pkt)
                         default:
                             break
                         }
@@ -662,6 +664,9 @@ public final class TDClientController {
     public var autoConnectOnLaunch: Bool {
         didSet { prefs.clientAutoConnectOnLaunch = autoConnectOnLaunch }
     }
+    public var metalEDREnabled: Bool {
+        didSet { prefs.clientMetalEDREnabled = metalEDREnabled }
+    }
     public var launchAtLogin: Bool = false
     public var overlaysVisible: Bool = true
 
@@ -709,6 +714,7 @@ public final class TDClientController {
         self.showMiniHUD = preferences.clientShowMiniHUD
         self.audioPlaybackEnabled = preferences.clientAudioPlaybackEnabled
         self.autoConnectOnLaunch = preferences.clientAutoConnectOnLaunch
+        self.metalEDREnabled = preferences.clientMetalEDREnabled
         self.launchAtLogin = TDLoginItemManager.isEnabled
         self.audioPlayer.setEnabled(preferences.clientAudioPlaybackEnabled)
 
@@ -865,6 +871,13 @@ public final class TDClientController {
                     return st.windows[sid]
                 }
                 win?.enqueueVideoFrame(packet)
+            case .losslessTileFrame:
+                let sid = packet.header.streamID
+                let win = videoLock.withLock { st -> TDDisplayRenderWindow? in
+                    st.frameCounts[sid, default: 0] += 1
+                    return st.windows[sid]
+                }
+                win?.enqueueLosslessTileFrame(packet)
             case .audioFrame:
                 audio.enqueueAudioPacket(packet)
             default:
@@ -915,6 +928,7 @@ public final class TDClientController {
                 title: "Host → #\(spec.streamID + 1) \(spec.name)",
                 targetScreen: screen,
                 fullscreenOverlay: fullscreenOverlayMode,
+                useMetalEDR: metalEDREnabled,
                 onNeedsKeyframe: { sid in
                     guard let connRef else { return }
                     if let pkt = try? TDControlMessage.requestKeyframe(streamID: sid).toPacket() {
@@ -977,6 +991,13 @@ public final class TDClientController {
                     return st.windows[sid]
                 }
                 win?.enqueueVideoFrame(packet)
+            case .losslessTileFrame:
+                let sid = packet.header.streamID
+                let win = videoLock.withLock { st -> TDDisplayRenderWindow? in
+                    st.frameCounts[sid, default: 0] += 1
+                    return st.windows[sid]
+                }
+                win?.enqueueLosslessTileFrame(packet)
             default:
                 break
             }

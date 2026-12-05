@@ -109,4 +109,9 @@ public final class TDUserPreferences: @unchecked Sendable {
         get { defaults.object(forKey: key("clientAutoConnectOnLaunch")) as? Bool ?? false }
         set { defaults.set(newValue, forKey: key("clientAutoConnectOnLaunch")) }
     }
+
+    public var clientMetalEDREnabled: Bool {
+        get { defaults.object(forKey: key("clientMetalEDREnabled")) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: key("clientMetalEDREnabled")) }
+    }
 }

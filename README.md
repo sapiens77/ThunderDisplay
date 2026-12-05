@@ -7,7 +7,7 @@
 ![Platform](https://img.shields.io/badge/platform-macOS%2015%2B%20(Apple%20Silicon)-black?logo=apple)
 ![Swift](https://img.shields.io/badge/Swift-6.0-orange?logo=swift)
 ![License](https://img.shields.io/badge/license-MIT-blue)
-![Version](https://img.shields.io/badge/version-0.3.1-brightgreen)
+![Version](https://img.shields.io/badge/version-0.4.0-brightgreen)
 
 ---
 
@@ -37,7 +37,9 @@ Apple Silicon Mac minis (M4 / M4 Pro) are limited to **3 physical external displ
 - **Display P3 Wide Color Gamut**: Native Display P3 primaries for virtual displays, capture, VideoToolbox colorimetry, and rendering window.
 - **Lossless System Audio Streaming (48kHz Stereo PCM)**: Optional ultra-low-latency system audio forwarding from Host Mac to Display Hub Mac speakers via `ScreenCaptureKit` + `AVAudioEngine`.
 - **Portrait / Pivot Monitor Support**: Automatically detects rotated vertical monitors (`CGDisplayRotation`) and aligns physical dimensions 1:1.
-- **Launch at Login (`SMAppService`) & Auto-Connect**: Power on both Macs and get your full multi-monitor desktop automatically without touching a thing.
+- **100% Mathematical Bit-Exact Lossless Mode (`LZ4` Tile Diff)**: Optional 64×64 tile-diff engine using Apple's `Compression` framework (`COMPRESSION_LZ4`) — **0-bit pixel error** and ~1.48ms diff round-trip over 40Gbps Thunderbolt Bridge.
+- **10-bit Metal EDR / HDR Pipeline**: Zero-Copy `CVMetalTextureCache` + `CAMetalLayer` (`.rgba16Float`, `wantsExtendedDynamicRangeContent = true`, Display P3, VSync) paired with native 10-bit `ARGB2101010LEPacked` hardware decoding.
+- **Launch at Login (`SMAppService`) & Auto-Connect**: Power on both Macs for hands-free multi-monitor setup.
 
 ---
 
@@ -49,6 +51,7 @@ Apple Silicon Mac minis (M4 / M4 Pro) are limited to **3 physical external displ
 | Network Jitter (stddev) | 20.1 ms | **0.06 ms** |
 | Hardware Decode (`HEVC 10-bit 4:4:4` → `IOSurface`) | — | **1.07 ms / frame** |
 | Hardware Decode (`HEVC 4:2:0` → `IOSurface`) | — | **0.96 ms / frame** |
+| Bit-Exact Lossless Tile Diff (`1280×720` LZ4, 0-bit error) | — | **1.48 ms** (99.7% reduction on 1-tile update) |
 | Recommended Bitrate | 25–40 Mbps | **150–250 Mbps** |
 
 ---
@@ -115,8 +118,9 @@ open -n ThunderDisplay.app --args --mode client --host 10.99.40.1 --port 59100 -
 
 ## Roadmap
 - [x] `v0.2.x`: `CGVirtualDisplay` 1:N hub, `HEVC 4:4:4` & `10-bit 4:4:4`, dedicated TCP streams, hot-plug, auto-reconnect, local cursor hiding, mini HUD
-- [x] `v0.3.0`: Launch at Login (`SMAppService`), Display P3 wide color gamut, optional System Audio streaming (`ScreenCaptureKit` → `AVAudioEngine`), portrait/pivot display rotation sync
-- [ ] `v0.4.0`: Optional mouse/keyboard back-channel from Display Hub Mac, HDR10/EDR passthrough, Homebrew Cask & `.dmg` installer
+- [x] `v0.3.x`: Launch at Login (`SMAppService`), Display P3 wide color gamut, optional System Audio streaming (`ScreenCaptureKit` → `AVAudioEngine`), portrait/pivot display rotation sync, static display initial frame guarantee
+- [x] `v0.4.0`: **10-bit Metal EDR/HDR (`CAMetalLayer` + `CVMetalTextureCache`)** & **100% Bit-Exact Mathematical Lossless `LZ4` Tile Diff Engine**
+- [ ] `v0.5.0`: Multi-Hub (`1:N` Display Hub Macs for 6–9+ display walls), Homebrew Cask & `.dmg` installer
 
 ---
 

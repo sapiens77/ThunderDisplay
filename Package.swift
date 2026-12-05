@@ -37,7 +37,9 @@ let package = Package(
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("IOKit"),
+                .linkedFramework("Metal"),
                 .linkedFramework("Network"),
+                .linkedFramework("QuartzCore"),
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("ServiceManagement"),
                 .linkedFramework("VideoToolbox")

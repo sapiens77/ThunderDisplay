@@ -39,8 +39,10 @@ public struct TDEncoderConfig: Sendable, Equatable {
 
     public var capturePixelFormat: OSType {
         switch qualityProfile {
-        case .crisp444, .studio44410:
+        case .losslessLZ4, .crisp444:
             return kCVPixelFormatType_32BGRA
+        case .studio44410:
+            return kCVPixelFormatType_ARGB2101010LEPacked
         case .vivid10Bit:
             return kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
         case .balanced, .h264Fast:
@@ -156,7 +158,7 @@ public final class TDVideoEncoder: @unchecked Sendable {
         }
 
         switch config.qualityProfile {
-        case .crisp444:
+        case .losslessLZ4, .crisp444:
             let rc = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: "HEVC_Main444_AutoLevel" as CFString)
             if rc != noErr {
                 VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
@@ -242,7 +244,7 @@ public final class TDVideoEncoder: @unchecked Sendable {
         var packets: [TDPacket] = []
 
         if let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) {
-            if let formatPayload = Self.extractFormatPayload(from: formatDesc, codec: config.codec) {
+            if let formatPayload = Self.extractFormatPayload(from: formatDesc, codec: config.codec, is10Bit: config.qualityProfile.is10Bit) {
                 let serialized = formatPayload.serialize()
                 let shouldEmitFormat: Bool = lock.withLock { st in
                     let changed = st.lastFormatPayload != serialized
@@ -312,7 +314,7 @@ public final class TDVideoEncoder: @unchecked Sendable {
         return true
     }
 
-    public static func extractFormatPayload(from formatDesc: CMFormatDescription, codec: TDVideoCodec) -> TDVideoFormatPayload? {
+    public static func extractFormatPayload(from formatDesc: CMFormatDescription, codec: TDVideoCodec, is10Bit: Bool = false) -> TDVideoFormatPayload? {
         let dims = CMVideoFormatDescriptionGetDimensions(formatDesc)
         var parameterSets: [Data] = []
         var nalHeaderLen: Int32 = 4
@@ -377,7 +379,8 @@ public final class TDVideoEncoder: @unchecked Sendable {
             width: UInt32(max(0, dims.width)),
             height: UInt32(max(0, dims.height)),
             nalUnitHeaderLength: UInt8(max(1, nalHeaderLen)),
-            parameterSets: parameterSets
+            parameterSets: parameterSets,
+            is10Bit: is10Bit
         )
     }
 }
@@ -562,12 +565,16 @@ public final class TDVideoSampleRebuilder: @unchecked Sendable {
 
 /// Dedicated Apple Silicon hardware decoder (`VTDecompressionSession`) producing IOSurface-backed
 /// `CVPixelBuffer` frames synchronously in ~1ms with zero playback-clock buffering.
+/// Supports 10-bit (`ARGB2101010LEPacked`) Metal/EDR output with automatic 8-bit `32BGRA` fallback.
 public final class TDHardwareVideoDecoder: @unchecked Sendable {
     private let rebuilder = TDVideoSampleRebuilder()
     private var session: VTDecompressionSession?
     private var activeFormatDesc: CMVideoFormatDescription?
+    public var prefer10BitOutput: Bool
 
-    public init() {}
+    public init(prefer10BitOutput: Bool = true) {
+        self.prefer10BitOutput = prefer10BitOutput
+    }
 
     public func updateFormat(from payload: TDVideoFormatPayload) throws {
         let newDesc = try TDVideoSampleRebuilder.makeFormatDescription(from: payload)
@@ -584,23 +591,35 @@ public final class TDHardwareVideoDecoder: @unchecked Sendable {
         let decoderSpec: [CFString: Any] = [
             kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: true
         ]
-        let destAttrs: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
-            kCVPixelBufferMetalCompatibilityKey: true
-        ]
+
+        // Use native 10-bit RGB10A2 output specifically for 10-bit HEVC streams (zero 8-bit conversion penalty!).
+        let candidateFormats: [OSType] = (prefer10BitOutput && payload.is10Bit && payload.codec == .hevc)
+            ? [kCVPixelFormatType_ARGB2101010LEPacked, kCVPixelFormatType_32BGRA]
+            : [kCVPixelFormatType_32BGRA]
 
         var created: VTDecompressionSession?
-        let status = VTDecompressionSessionCreate(
-            allocator: kCFAllocatorDefault,
-            formatDescription: newDesc,
-            decoderSpecification: decoderSpec as CFDictionary,
-            imageBufferAttributes: destAttrs as CFDictionary,
-            outputCallback: nil,
-            decompressionSessionOut: &created
-        )
-        guard status == noErr, let created else {
-            throw TDVideoCodecError.formatDescriptionCreationFailed(status)
+        var lastStatus: OSStatus = noErr
+        for pixFmt in candidateFormats {
+            let destAttrs: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: pixFmt,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+                kCVPixelBufferMetalCompatibilityKey: true
+            ]
+            lastStatus = VTDecompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                formatDescription: newDesc,
+                decoderSpecification: decoderSpec as CFDictionary,
+                imageBufferAttributes: destAttrs as CFDictionary,
+                outputCallback: nil,
+                decompressionSessionOut: &created
+            )
+            if lastStatus == noErr, created != nil {
+                break
+            }
+        }
+
+        guard lastStatus == noErr, let created else {
+            throw TDVideoCodecError.formatDescriptionCreationFailed(lastStatus)
         }
 
         VTSessionSetProperty(created, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)

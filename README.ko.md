@@ -32,6 +32,8 @@ Apple Silicon 맥미니(M4 / M4 Pro)는 하드웨어 물리 외장 모니터가 
 - **Display P3 광색역**: 가상 디스플레이 원색 좌표·캡처·인코딩·출력 창 전체에 Display P3 광색역을 네이티브 적용합니다.
 - **시스템 오디오 동시 전송 (48kHz Stereo PCM)**: 선택 토글로 Host Mac의 시스템 사운드를 Display Hub Mac 스피커로 초저지연 전송합니다.
 - **세로 피벗 모니터 자동 대응**: 세로로 회전된 코딩 모니터(`90°`/`270°`)를 자동 감지해 물리 크기·비율을 1:1로 맞춥니다.
+- **수학적 100% 무손실 타일 엔진 (`LZ4`)**: 40Gbps 썬더볼트 전용 `64×64` 타일 Diff + Apple `COMPRESSION_LZ4` 모드로 **픽셀 0-비트 오차(완전 무손실)**를 구현합니다.
+- **10-bit Metal EDR / HDR 파이프라인**: `CVMetalTextureCache` Zero-Copy + `CAMetalLayer` (`.rgba16Float`, `wantsExtendedDynamicRangeContent`, VSync) + 네이티브 10-bit `ARGB2101010LEPacked` 하드웨어 디코딩을 지원합니다.
 - **로그인 시 자동 실행 (`SMAppService`) & 자동 연결**: 양쪽 Mac 전원만 켜면 손 안 대고 자동으로 멀티 모니터를 복원합니다.
 
 ---

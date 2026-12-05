@@ -35,6 +35,7 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
     private let audioQueue: DispatchQueue
     private var stream: SCStream?
     private var encoder: TDVideoEncoder?
+    private var losslessEncoder: TDLosslessTileEncoder?
     private var activeFilter: SCContentFilter?
     private var activeStreamConfig: SCStreamConfiguration?
     private let onPackets: @Sendable ([TDPacket]) -> Void
@@ -93,15 +94,21 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
             throw TDScreenCaptureError.displayNotFound(displayID)
         }
 
-        let enc = try TDVideoEncoder(config: encoderConfig) { [weak self] packets in
-            guard let self else { return }
-            let byteCount = packets.reduce(0) { $0 + $1.payload.count + TDFrameHeader.byteSize }
-            self.statsLock.withLock { st in
-                st.bytesEncoded += UInt64(byteCount)
+        if encoderConfig.qualityProfile.isLosslessTile {
+            self.losslessEncoder = TDLosslessTileEncoder(streamID: streamID)
+            self.encoder = nil
+        } else {
+            let enc = try TDVideoEncoder(config: encoderConfig) { [weak self] packets in
+                guard let self else { return }
+                let byteCount = packets.reduce(0) { $0 + $1.payload.count + TDFrameHeader.byteSize }
+                self.statsLock.withLock { st in
+                    st.bytesEncoded += UInt64(byteCount)
+                }
+                self.onPackets(packets)
             }
-            self.onPackets(packets)
+            self.encoder = enc
+            self.losslessEncoder = nil
         }
-        self.encoder = enc
 
         let filter = SCContentFilter(display: targetDisplay, excludingWindows: [])
         let streamConfig = SCStreamConfiguration()
@@ -143,8 +150,21 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
         }
     }
 
+    private func encodeAndEmit(pixelBuffer: CVPixelBuffer, pts: CMTime) {
+        if let lossless = losslessEncoder {
+            if let pkt = try? lossless.encode(pixelBuffer: pixelBuffer) {
+                let bytes = pkt.payload.count + TDFrameHeader.byteSize
+                statsLock.withLock { $0.bytesEncoded += UInt64(bytes) }
+                onPackets([pkt])
+            }
+        } else {
+            try? encoder?.encode(pixelBuffer: pixelBuffer, presentationTimeStamp: pts)
+        }
+    }
+
     private func captureAndEncodeInitialSnapshot() async {
-        guard let filter = activeFilter, let cfg = activeStreamConfig, let enc = encoder else { return }
+        guard let filter = activeFilter, let cfg = activeStreamConfig else { return }
+        guard encoder != nil || losslessEncoder != nil else { return }
         do {
             let sb = try await SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg)
             guard let pb = CMSampleBufferGetImageBuffer(sb) else { return }
@@ -153,10 +173,12 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
                 st.framesCaptured += 1
                 st.lastBuffer = boxed
             }
-            sampleQueue.async {
-                enc.forceNextKeyframe()
+            sampleQueue.async { [weak self] in
+                guard let self else { return }
+                self.encoder?.forceNextKeyframe()
+                self.losslessEncoder?.forceNextFullFrame()
                 let nowPTS = CMClockGetTime(CMClockGetHostTimeClock())
-                try? enc.encode(pixelBuffer: boxed.pixelBuffer, presentationTimeStamp: nowPTS)
+                self.encodeAndEmit(pixelBuffer: boxed.pixelBuffer, pts: nowPTS)
             }
         } catch {
             // Non-fatal: normal SCStream frames will still arrive on display activity.
@@ -165,14 +187,17 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
 
     public func forceKeyframe() {
         encoder?.forceNextKeyframe()
+        losslessEncoder?.forceNextFullFrame()
         // If the display is static, immediately re-encode the cached pixel buffer as a keyframe
         // so dedicated video channels and newly attached receivers render instantly without waiting.
         let cached = statsLock.withLock { $0.lastBuffer }
-        if let cached, let enc = encoder {
-            sampleQueue.async {
-                enc.forceNextKeyframe()
+        if let cached, (encoder != nil || losslessEncoder != nil) {
+            sampleQueue.async { [weak self] in
+                guard let self else { return }
+                self.encoder?.forceNextKeyframe()
+                self.losslessEncoder?.forceNextFullFrame()
                 let nowPTS = CMClockGetTime(CMClockGetHostTimeClock())
-                try? enc.encode(pixelBuffer: cached.pixelBuffer, presentationTimeStamp: nowPTS)
+                self.encodeAndEmit(pixelBuffer: cached.pixelBuffer, pts: nowPTS)
             }
         } else {
             Task { [weak self] in
@@ -191,6 +216,7 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
         activeStreamConfig = nil
         encoder?.invalidate()
         encoder = nil
+        losslessEncoder = nil
     }
 
     public func snapshotStats() -> (frames: UInt64, bytes: UInt64) {
@@ -228,7 +254,7 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
             st.framesCaptured += 1
             st.lastBuffer = boxed
         }
-        try? encoder?.encode(pixelBuffer: pixelBuffer, presentationTimeStamp: pts)
+        encodeAndEmit(pixelBuffer: pixelBuffer, pts: pts)
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: any Error) {

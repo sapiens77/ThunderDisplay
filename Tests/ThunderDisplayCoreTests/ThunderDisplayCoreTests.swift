@@ -8,7 +8,7 @@ import os
 final class ThunderDisplayCoreTests: XCTestCase {
 
     func testVersionMetadata() {
-        XCTAssertEqual(ThunderDisplayVersion.current, "0.3.1")
+        XCTAssertEqual(ThunderDisplayVersion.current, "0.4.0")
         XCTAssertEqual(ThunderDisplayVersion.protocolVersion, 1)
         XCTAssertEqual(ThunderDisplayVersion.bonjourServiceType, "_thunderdisplay._tcp")
         // Verify odd encoder dimensions are normalized to even for NV12/HEVC compatibility.
@@ -17,6 +17,109 @@ final class ThunderDisplayCoreTests: XCTestCase {
         XCTAssertEqual(cfg.height, 1066)
         XCTAssertEqual(cfg.capturePixelFormat, kCVPixelFormatType_32BGRA)
         XCTAssertEqual(cfg.colorSpace, .displayP3)
+        let cfg10 = TDEncoderConfig(streamID: 1, width: 1920, height: 1080, qualityProfile: .studio44410)
+        XCTAssertEqual(cfg10.capturePixelFormat, kCVPixelFormatType_ARGB2101010LEPacked)
+    }
+
+    func testBitExactLosslessLZ4TileRoundTripAndDiff() throws {
+        let width = 1280
+        let height = 720
+        let rowBytes = width * 4
+
+        var pb: CVPixelBuffer?
+        let rc = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, nil, &pb)
+        XCTAssertEqual(rc, kCVReturnSuccess)
+        let srcPB = try XCTUnwrap(pb)
+
+        // Fill Frame 1 with synthetic gradient + sharp high-frequency text-like bars
+        var expectedBytes = [UInt8](repeating: 0, count: rowBytes * height)
+        CVPixelBufferLockBaseAddress(srcPB, [])
+        let srcBase = CVPixelBufferGetBaseAddress(srcPB)!.assumingMemoryBound(to: UInt8.self)
+        let srcStride = CVPixelBufferGetBytesPerRow(srcPB)
+        for y in 0..<height {
+            for x in 0..<width {
+                let b = UInt8((x * 3 + y) & 0xFF)
+                let g = UInt8(((x ^ y) & 1 == 0) ? 240 : 16)
+                let r = UInt8((y * 2) & 0xFF)
+                let a: UInt8 = 255
+                let sOff = y * srcStride + x * 4
+                let eOff = y * rowBytes + x * 4
+                srcBase[sOff] = b; srcBase[sOff + 1] = g; srcBase[sOff + 2] = r; srcBase[sOff + 3] = a
+                expectedBytes[eOff] = b; expectedBytes[eOff + 1] = g; expectedBytes[eOff + 2] = r; expectedBytes[eOff + 3] = a
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(srcPB, [])
+
+        let encoder = TDLosslessTileEncoder(streamID: 0, tileSize: 64)
+        let assembler = TDLosslessTileAssembler()
+
+        // 1. Full frame bit-exact verification
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let fullPkt = try XCTUnwrap(try encoder.encode(pixelBuffer: srcPB))
+        let assembled1 = try assembler.assemble(packet: fullPkt)
+        let fullMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
+        XCTAssertTrue(assembled1.isFullFrame)
+        XCTAssertEqual(fullPkt.header.type, .losslessTileFrame)
+        XCTAssertNotNil(CVPixelBufferGetIOSurface(assembled1.pixelBuffer))
+
+        // Compare every single byte of all 921,600 pixels (3.68 MB) for 0-bit error!
+        CVPixelBufferLockBaseAddress(assembled1.pixelBuffer, .readOnly)
+        let dstBase = CVPixelBufferGetBaseAddress(assembled1.pixelBuffer)!.assumingMemoryBound(to: UInt8.self)
+        let dstStride = CVPixelBufferGetBytesPerRow(assembled1.pixelBuffer)
+        expectedBytes.withUnsafeBytes { expRaw in
+            let expPtr = expRaw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            for y in 0..<height {
+                XCTAssertEqual(memcmp(dstBase + y * dstStride, expPtr + y * rowBytes, rowBytes), 0, "Row \(y) must match bit-for-bit")
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(assembled1.pixelBuffer, .readOnly)
+
+        // 2. Partial diff frame (modify only 1 tile at top-left 64x64)
+        CVPixelBufferLockBaseAddress(srcPB, [])
+        for y in 4..<40 {
+            for x in 4..<40 {
+                let sOff = y * srcStride + x * 4
+                let eOff = y * rowBytes + x * 4
+                srcBase[sOff] = 0x11; srcBase[sOff + 1] = 0x99; srcBase[sOff + 2] = 0xEE; srcBase[sOff + 3] = 0xFF
+                expectedBytes[eOff] = 0x11; expectedBytes[eOff + 1] = 0x99; expectedBytes[eOff + 2] = 0xEE; expectedBytes[eOff + 3] = 0xFF
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(srcPB, [])
+
+        let t1 = DispatchTime.now().uptimeNanoseconds
+        let diffPkt = try XCTUnwrap(try encoder.encode(pixelBuffer: srcPB))
+        let assembled2 = try assembler.assemble(packet: diffPkt)
+        let diffMs = Double(DispatchTime.now().uptimeNanoseconds - t1) / 1_000_000.0
+        XCTAssertFalse(assembled2.isFullFrame)
+        XCTAssertEqual(assembled2.tileCount, 1, "Only the single modified 64x64 tile should be transmitted")
+        XCTAssertLessThan(diffPkt.payload.count, 16_500)
+
+        CVPixelBufferLockBaseAddress(assembled2.pixelBuffer, .readOnly)
+        let dstBase2 = CVPixelBufferGetBaseAddress(assembled2.pixelBuffer)!.assumingMemoryBound(to: UInt8.self)
+        let dstStride2 = CVPixelBufferGetBytesPerRow(assembled2.pixelBuffer)
+        expectedBytes.withUnsafeBytes { expRaw in
+            let expPtr = expRaw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            for y in 0..<height {
+                XCTAssertEqual(memcmp(dstBase2 + y * dstStride2, expPtr + y * rowBytes, rowBytes), 0, "Post-diff row \(y) must match bit-for-bit")
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(assembled2.pixelBuffer, .readOnly)
+
+        // 3. Unchanged frame emits nil (0 bytes sent)
+        XCTAssertNil(try encoder.encode(pixelBuffer: srcPB))
+
+        print(String(format: "[BENCH-LOSSLESS] 1280x720 Full=%.2fms (%d bytes), 1-Tile Diff=%.2fms (%d bytes) -> 0-bit exact!",
+                     fullMs, fullPkt.payload.count, diffMs, diffPkt.payload.count))
+    }
+
+    @MainActor
+    func testMetalEDR10BitPixelFormatSupport() {
+        XCTAssertEqual(TDMetalSurfaceView.metalPixelFormat(for: kCVPixelFormatType_32BGRA), .bgra8Unorm)
+        XCTAssertEqual(TDMetalSurfaceView.metalPixelFormat(for: kCVPixelFormatType_ARGB2101010LEPacked), .bgr10a2Unorm)
+        XCTAssertEqual(TDMetalSurfaceView.metalPixelFormat(for: kCVPixelFormatType_64RGBAHalf), .rgba16Float)
+        let metalView = TDMetalSurfaceView(frame: NSRect(x: 0, y: 0, width: 320, height: 180), edrEnabled: true)
+        XCTAssertNotNil(metalView, "Apple Silicon Metal EDR surface view must initialize cleanly")
+        XCTAssertTrue(metalView?.edrEnabled == true)
     }
 
     func testAudioPacketPayloadRoundTripAndPCMBuffer() throws {

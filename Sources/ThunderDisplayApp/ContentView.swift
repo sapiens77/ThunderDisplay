@@ -169,7 +169,9 @@ private struct HostDashboardView: View {
                             Text("\(controller.bitrateMbps) Mbps")
                                 .font(.body.monospacedDigit().bold())
                                 .frame(width: 78, alignment: .trailing)
-                            Text("(TB4 150~250 Mbps 권장 · Wi-Fi 25~40 Mbps)")
+                            Text(controller.qualityProfile.isLosslessTile
+                                 ? "(⚡ 100% 무손실 LZ4 타일 모드: 비트레이트 무제한)"
+                                 : "(TB4 150~250 Mbps 권장 · Wi-Fi 25~40 Mbps)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -347,6 +349,7 @@ private struct ClientDashboardView: View {
                     }
 
                     HStack(spacing: 18) {
+                        Toggle("Metal 10-bit EDR/HDR", isOn: $controller.metalEDREnabled)
                         Toggle("앱 실행 시 자동 연결", isOn: $controller.autoConnectOnLaunch)
                         Toggle("로그인 시 자동 실행", isOn: Binding(
                             get: { controller.launchAtLogin },

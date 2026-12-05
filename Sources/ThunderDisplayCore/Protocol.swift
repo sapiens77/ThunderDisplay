@@ -7,6 +7,7 @@ public enum TDPacketType: UInt8, Sendable, Equatable {
     case ping = 4
     case pong = 5
     case audioFrame = 6
+    case losslessTileFrame = 7
 }
 
 public struct TDFrameFlags: OptionSet, Sendable, Equatable {
@@ -44,7 +45,7 @@ public enum TDProtocolError: Error, LocalizedError, Equatable {
 public struct TDFrameHeader: Sendable, Equatable {
     public static let byteSize = 16
     public static let magic: UInt32 = 0x5444_5350 // "TDSP"
-    public static let maxPayloadSize: UInt32 = 32 * 1024 * 1024 // 32 MB
+    public static let maxPayloadSize: UInt32 = 64 * 1024 * 1024 // 64 MB (supports full lossless 4K/5K keyframes)
 
     public var type: TDPacketType
     public var flags: TDFrameFlags
@@ -223,13 +224,22 @@ public enum TDColorSpace: String, Codable, Sendable, Equatable, CaseIterable, Id
 }
 
 public enum TDQualityProfile: String, Codable, Sendable, Equatable, CaseIterable, Identifiable {
-    case crisp444 = "crisp444"
+    case losslessLZ4 = "losslessLZ4"
     case studio44410 = "studio44410"
+    case crisp444 = "crisp444"
     case vivid10Bit = "vivid10Bit"
     case balanced = "balanced"
     case h264Fast = "h264Fast"
 
     public var id: String { rawValue }
+
+    public var isLosslessTile: Bool {
+        self == .losslessLZ4
+    }
+
+    public var is10Bit: Bool {
+        self == .studio44410 || self == .vivid10Bit
+    }
 
     public var codec: TDVideoCodec {
         self == .h264Fast ? .h264 : .hevc
@@ -237,10 +247,12 @@ public enum TDQualityProfile: String, Codable, Sendable, Equatable, CaseIterable
 
     public var displayName: String {
         switch self {
+        case .losslessLZ4:
+            return "⚡ 100% 무손실 타일 (LZ4 · 0비트 오차 · TB4 전용)"
+        case .studio44410:
+            return "HEVC 10-bit 4:4:4 (10-bit Metal/EDR 최고화질)"
         case .crisp444:
             return "HEVC 4:4:4 (칼선명 텍스트 · TB4 권장)"
-        case .studio44410:
-            return "HEVC 10-bit 4:4:4 (스튜디오 최고화질)"
         case .vivid10Bit:
             return "HEVC 10-bit 4:2:0 (광색역/저대역)"
         case .balanced:
@@ -252,8 +264,9 @@ public enum TDQualityProfile: String, Codable, Sendable, Equatable, CaseIterable
 
     public var shortTag: String {
         switch self {
-        case .crisp444: return "HEVC 4:4:4"
+        case .losslessLZ4: return "LOSSLESS LZ4"
         case .studio44410: return "HEVC 10b 4:4:4"
+        case .crisp444: return "HEVC 4:4:4"
         case .vivid10Bit: return "HEVC 10-bit"
         case .balanced: return "HEVC 4:2:0"
         case .h264Fast: return "H.264"
@@ -286,31 +299,36 @@ public enum TDVideoCodec: UInt8, Sendable, Equatable {
 }
 
 /// Compact binary container for HEVC (VPS/SPS/PPS) or H.264 (SPS/PPS) parameter sets.
-/// Layout: [codec:1B][width:4B][height:4B][nalHeaderLen:1B][count:1B] + count * ([len:2B][bytes])
+/// Layout: [codecAndBits:1B][width:4B][height:4B][nalHeaderLen:1B][count:1B] + count * ([len:2B][bytes])
+/// Bit 7 (0x80) of codecAndBits signals a 10-bit stream for native 10-bit Metal/EDR output.
 public struct TDVideoFormatPayload: Sendable, Equatable {
     public let codec: TDVideoCodec
     public let width: UInt32
     public let height: UInt32
     public let nalUnitHeaderLength: UInt8
     public let parameterSets: [Data]
+    public let is10Bit: Bool
 
     public init(
         codec: TDVideoCodec,
         width: UInt32,
         height: UInt32,
         nalUnitHeaderLength: UInt8 = 4,
-        parameterSets: [Data]
+        parameterSets: [Data],
+        is10Bit: Bool = false
     ) {
         self.codec = codec
         self.width = width
         self.height = height
         self.nalUnitHeaderLength = nalUnitHeaderLength
         self.parameterSets = parameterSets
+        self.is10Bit = is10Bit
     }
 
     public func serialize() -> Data {
         var data = Data()
-        data.append(codec.rawValue)
+        let codecByte = codec.rawValue | (is10Bit ? 0x80 : 0x00)
+        data.append(codecByte)
         data.appendBigEndian(width)
         data.appendBigEndian(height)
         data.append(nalUnitHeaderLength)
@@ -326,7 +344,9 @@ public struct TDVideoFormatPayload: Sendable, Equatable {
         guard data.count >= 11 else {
             throw TDProtocolError.invalidVideoFormatPayload
         }
-        guard let codec = TDVideoCodec(rawValue: data[data.startIndex]) else {
+        let rawCodecByte = data[data.startIndex]
+        let is10Bit = (rawCodecByte & 0x80) != 0
+        guard let codec = TDVideoCodec(rawValue: rawCodecByte & 0x7F) else {
             throw TDProtocolError.invalidVideoFormatPayload
         }
         let width = data.readBigEndianUInt32(at: 1)
@@ -354,7 +374,8 @@ public struct TDVideoFormatPayload: Sendable, Equatable {
             width: width,
             height: height,
             nalUnitHeaderLength: nalHeaderLen,
-            parameterSets: sets
+            parameterSets: sets,
+            is10Bit: is10Bit
         )
     }
 }

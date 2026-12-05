@@ -18,6 +18,49 @@ public struct TDStreamLiveStats: Sendable, Equatable, Identifiable {
     public var totalFrames: UInt64
 }
 
+/// Deterministic state machine governing Host capture stream recovery across macOS
+/// screen lock, display sleep, system wake, session activation, and SCStream termination.
+public struct TDHostRecoveryPolicy: Sendable, Equatable {
+    public private(set) var isScreenLocked: Bool = false
+    public private(set) var pendingRecovery: Bool = false
+
+    public init() {}
+
+    public mutating func handleScreenLocked() {
+        isScreenLocked = true
+        pendingRecovery = true
+    }
+
+    public mutating func handleScreenUnlocked() -> Bool {
+        isScreenLocked = false
+        pendingRecovery = false
+        return true
+    }
+
+    public mutating func handleSystemOrDisplayWake() -> Bool {
+        if isScreenLocked {
+            pendingRecovery = true
+            return false
+        }
+        pendingRecovery = false
+        return true
+    }
+
+    public mutating func handleSessionBecameActive() -> Bool {
+        isScreenLocked = false
+        pendingRecovery = false
+        return true
+    }
+
+    public mutating func handleStreamStoppedBySystem() -> Bool {
+        if isScreenLocked {
+            pendingRecovery = true
+            return false
+        }
+        return true
+    }
+}
+
 /// Host Mac session controller: accepts control + per-display dedicated TCP video channels,
 /// creates matching virtual displays via CGVirtualDisplay, captures via ScreenCaptureKit,
 /// and encodes via VideoToolbox (including HEVC 4:4:4 & 10-bit 4:4:4).
@@ -72,6 +115,10 @@ public final class TDHostController {
     private var selfTestWindow: TDDisplayRenderWindow?
     private var statsTimer: Timer?
     private var prevSnapshots: [UInt16: (frames: UInt64, bytes: UInt64, time: Date)] = [:]
+    private var recoveryPolicy = TDHostRecoveryPolicy()
+    private var recoveryTask: Task<Void, Never>?
+    private var hostWorkspaceObservers: [NSObjectProtocol] = []
+    private var hostDistributedObservers: [NSObjectProtocol] = []
 
     public init(preferences: TDUserPreferences = .shared) {
         self.prefs = preferences
@@ -85,6 +132,7 @@ public final class TDHostController {
         self.hardwareCursorRelayEnabled = preferences.hostHardwareCursorRelay
         self.launchAtLogin = TDLoginItemManager.isEnabled
         refreshEnvironment()
+        installHostSystemObservers()
     }
 
     public func setLaunchAtLogin(_ enabled: Bool) {
@@ -419,6 +467,11 @@ public final class TDHostController {
                         Task { @MainActor in
                             self?.appendLog("[Capture Error] \(errMsg)")
                         }
+                    },
+                    onStreamStopped: { [weak self] stoppedSID, reason in
+                        Task { @MainActor in
+                            self?.handlePipelineStoppedBySystem(streamID: stoppedSID, reason: reason)
+                        }
                     }
                 )
 
@@ -579,6 +632,8 @@ public final class TDHostController {
     }
 
     private func stopAllStreams() async {
+        recoveryTask?.cancel()
+        recoveryTask = nil
         cursorTracker.stop()
         if let mon = hostMouseMonitor {
             NSEvent.removeMonitor(mon)
@@ -595,6 +650,213 @@ public final class TDHostController {
         selfTestWindow?.close()
         selfTestWindow = nil
         isLocalSelfTestActive = false
+    }
+
+    private func installHostSystemObservers() {
+        let dnc = DistributedNotificationCenter.default()
+        let lockObs = dnc.addObserver(
+            forName: NSNotification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.recoveryPolicy.handleScreenLocked()
+                self.recoveryTask?.cancel()
+                self.recoveryTask = nil
+                self.appendLog("화면 잠금 감지 — 로그인 복귀 시 스트림 자동 재가동 예약")
+            }
+        }
+        let unlockObs = dnc.addObserver(
+            forName: NSNotification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.recoveryPolicy.handleScreenUnlocked() {
+                    self.scheduleCaptureRecovery(reason: "화면 잠금 해제", delayMs: 450)
+                }
+            }
+        }
+        hostDistributedObservers = [lockObs, unlockObs]
+
+        let wsnc = NSWorkspace.shared.notificationCenter
+        let screensWakeObs = wsnc.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.recoveryPolicy.handleSystemOrDisplayWake() {
+                    self.scheduleCaptureRecovery(reason: "디스플레이 깨어남", delayMs: 500)
+                }
+            }
+        }
+        let sysWakeObs = wsnc.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.recoveryPolicy.handleSystemOrDisplayWake() {
+                    self.scheduleCaptureRecovery(reason: "시스템 잠자기 해제", delayMs: 650)
+                }
+            }
+        }
+        let sessionActiveObs = wsnc.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.recoveryPolicy.handleSessionBecameActive() {
+                    self.scheduleCaptureRecovery(reason: "사용자 세션 복귀", delayMs: 450)
+                }
+            }
+        }
+        hostWorkspaceObservers = [screensWakeObs, sysWakeObs, sessionActiveObs]
+    }
+
+    private func handlePipelineStoppedBySystem(streamID: UInt16, reason: String) {
+        if recoveryPolicy.handleStreamStoppedBySystem() {
+            appendLog("스트림 #\(streamID + 1) 시스템 중단 감지 — 자동 복구 예약 (\(reason))")
+            scheduleCaptureRecovery(reason: "SCStream 시스템 중단", delayMs: 500)
+        } else {
+            appendLog("잠금 중 스트림 #\(streamID + 1) 중단 — 잠금 해제 시 자동 복구 대기")
+        }
+    }
+
+    private func scheduleCaptureRecovery(reason: String, delayMs: UInt64 = 450) {
+        let enabledMonitors = clientMonitors.filter { $0.enabled }
+        guard activeControlConnection != nil, !enabledMonitors.isEmpty else { return }
+        guard !recoveryPolicy.isScreenLocked else { return }
+
+        recoveryTask?.cancel()
+        recoveryTask = Task { @MainActor [weak self] in
+            let retryDelaysNs: [UInt64] = [
+                delayMs * 1_000_000,
+                1_000_000_000,
+                2_000_000_000
+            ]
+            for (attempt, waitNs) in retryDelaysNs.enumerated() {
+                try? await Task.sleep(nanoseconds: waitNs)
+                guard let self, !Task.isCancelled else { return }
+                guard !self.recoveryPolicy.isScreenLocked, self.activeControlConnection != nil else { return }
+
+                let ok = await self.recoverCapturePipelinesInPlace(reason: reason, attempt: attempt + 1)
+                if ok {
+                    return
+                }
+            }
+        }
+    }
+
+    private static func isDisplayOnline(_ displayID: CGDirectDisplayID) -> Bool {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return false }
+        var list = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetOnlineDisplayList(count, &list, &count) == .success else { return false }
+        return list.prefix(Int(count)).contains(displayID)
+    }
+
+    /// Restarts dead ScreenCaptureKit + VideoToolbox pipelines after screen lock/wake
+    /// while preserving existing live CGVirtualDisplay instances so user windows never jump!
+    private func recoverCapturePipelinesInPlace(reason: String, attempt: Int) async -> Bool {
+        let monitors = clientMonitors.filter { $0.enabled }
+        guard let controlConn = activeControlConnection, !monitors.isEmpty else { return true }
+
+        // Stop only capture pipelines; keep live CGVirtualDisplay instances untouched!
+        let oldPipes = capturePipelines
+        capturePipelines.removeAll()
+        for (_, pipe) in oldPipes {
+            await pipe.stop()
+        }
+
+        let channelLock = videoChannelLock
+        var liveVirtualMap: [UInt16: CGDirectDisplayID] = [:]
+        var allSucceeded = true
+
+        for (index, spec) in monitors.enumerated() {
+            do {
+                let displayID: CGDirectDisplayID
+                if let existing = virtualDisplayManager.display(for: spec.streamID),
+                   Self.isDisplayOnline(existing.displayID) {
+                    // Preserve existing virtual display -> ZERO window layout disruption!
+                    displayID = existing.displayID
+                } else {
+                    let recreated = try virtualDisplayManager.createOrReplaceDisplay(for: spec, colorSpace: colorSpace) { [weak self] terminatedID in
+                        Task { @MainActor in
+                            self?.appendLog("가상 모니터 #\(terminatedID + 1) 종료됨.")
+                        }
+                    }
+                    displayID = recreated.displayID
+                }
+                liveVirtualMap[spec.streamID] = displayID
+
+                let encConfig = TDEncoderConfig(
+                    streamID: spec.streamID,
+                    width: Int32(spec.pixelWidth),
+                    height: Int32(spec.pixelHeight),
+                    fps: targetFPS,
+                    bitrateMbps: bitrateMbps,
+                    qualityProfile: qualityProfile,
+                    colorSpace: colorSpace
+                )
+                let sid = spec.streamID
+                let shouldCaptureAudio = audioStreamingEnabled && index == 0
+                let pipeline = TDScreenCapturePipeline(
+                    streamID: sid,
+                    displayID: displayID,
+                    encoderConfig: encConfig,
+                    captureAudio: shouldCaptureAudio,
+                    showsCursor: !hardwareCursorRelayEnabled,
+                    onPackets: { packets in
+                        let targetConn = channelLock.withLock { $0[sid] } ?? controlConn
+                        for pkt in packets {
+                            targetConn.send(pkt)
+                        }
+                    },
+                    onAudioPacket: { audioPkt in
+                        controlConn.send(audioPkt)
+                    },
+                    onError: { [weak self] errMsg in
+                        Task { @MainActor in
+                            self?.appendLog("[Recovery Capture Error] \(errMsg)")
+                        }
+                    },
+                    onStreamStopped: { [weak self] stoppedSID, stopReason in
+                        Task { @MainActor in
+                            self?.handlePipelineStoppedBySystem(streamID: stoppedSID, reason: stopReason)
+                        }
+                    }
+                )
+
+                try await pipeline.start()
+                capturePipelines[sid] = pipeline
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    self?.capturePipelines[sid]?.forceKeyframe()
+                }
+            } catch {
+                allSucceeded = false
+                appendLog("[Warning] 복구 시도 #\(attempt) 스트림 #\(spec.streamID + 1) 실패: \(error.localizedDescription)")
+            }
+        }
+
+        if hardwareCursorRelayEnabled && !liveVirtualMap.isEmpty {
+            cursorTracker.start(virtualDisplays: liveVirtualMap) { pkt in
+                controlConn.send(pkt)
+            }
+        }
+
+        if allSucceeded {
+            appendLog("✅ 화면 복귀 자동 복구 완료 (\(reason)): \(liveVirtualMap.count)대 스트림 재가동 (창 배치 유지)")
+        }
+        return allSucceeded
     }
 
     private func startStatsTimer() {

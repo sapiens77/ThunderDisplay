@@ -8,7 +8,7 @@ import os
 final class ThunderDisplayCoreTests: XCTestCase {
 
     func testVersionMetadata() {
-        XCTAssertEqual(ThunderDisplayVersion.current, "0.4.3")
+        XCTAssertEqual(ThunderDisplayVersion.current, "0.4.4")
         XCTAssertEqual(ThunderDisplayVersion.protocolVersion, 1)
         XCTAssertEqual(ThunderDisplayVersion.bonjourServiceType, "_thunderdisplay._tcp")
         // Verify odd encoder dimensions are normalized to even for NV12/HEVC compatibility.
@@ -769,5 +769,35 @@ final class ThunderDisplayCoreTests: XCTestCase {
         let snapHidden = coordinator.takeLatestSnapshot()
         XCTAssertFalse(snapHidden.isVisible)
         XCTAssertNil(snapHidden.activeStreamID)
+    }
+
+    func testHostRecoveryPolicyLockUnlockAndStreamStop() {
+        var policy = TDHostRecoveryPolicy()
+        XCTAssertFalse(policy.isScreenLocked)
+        XCTAssertFalse(policy.pendingRecovery)
+
+        // 1. Screen locks -> stream stops & display wakes while STILL locked must defer recovery
+        policy.handleScreenLocked()
+        XCTAssertTrue(policy.isScreenLocked)
+        XCTAssertTrue(policy.pendingRecovery)
+        XCTAssertFalse(policy.handleStreamStoppedBySystem(), "Must not restart SCStream while locked")
+        XCTAssertFalse(policy.handleSystemOrDisplayWake(), "Display wake at login window must wait for unlock")
+        XCTAssertTrue(policy.pendingRecovery)
+
+        // 2. User logs back in -> unlock immediately triggers recovery
+        XCTAssertTrue(policy.handleScreenUnlocked())
+        XCTAssertFalse(policy.isScreenLocked)
+        XCTAssertFalse(policy.pendingRecovery)
+
+        // 3. Unexpected SCStream termination while unlocked triggers immediate recovery
+        XCTAssertTrue(policy.handleStreamStoppedBySystem())
+
+        // 4. Display wake without lock screen triggers immediate recovery
+        XCTAssertTrue(policy.handleSystemOrDisplayWake())
+
+        // 5. Session became active clears lock state and triggers recovery
+        policy.handleScreenLocked()
+        XCTAssertTrue(policy.handleSessionBecameActive())
+        XCTAssertFalse(policy.isScreenLocked)
     }
 }

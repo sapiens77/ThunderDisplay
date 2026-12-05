@@ -42,12 +42,14 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
     private let onPackets: @Sendable ([TDPacket]) -> Void
     private let onAudioPacket: (@Sendable (TDPacket) -> Void)?
     private let onError: @Sendable (String) -> Void
+    private let onStreamStopped: (@Sendable (UInt16, String) -> Void)?
     private let statsLock = OSAllocatedUnfairLock(initialState: Stats())
 
     private struct Stats: Sendable {
         var framesCaptured: UInt64 = 0
         var bytesEncoded: UInt64 = 0
         var lastBuffer: SendableCapturedBuffer? = nil
+        var isStopping: Bool = false
     }
 
     public init(
@@ -58,7 +60,8 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
         showsCursor: Bool = true,
         onPackets: @escaping @Sendable ([TDPacket]) -> Void,
         onAudioPacket: (@Sendable (TDPacket) -> Void)? = nil,
-        onError: @escaping @Sendable (String) -> Void
+        onError: @escaping @Sendable (String) -> Void,
+        onStreamStopped: (@Sendable (UInt16, String) -> Void)? = nil
     ) {
         self.streamID = streamID
         self.displayID = displayID
@@ -68,6 +71,7 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
         self.onPackets = onPackets
         self.onAudioPacket = onAudioPacket
         self.onError = onError
+        self.onStreamStopped = onStreamStopped
         self.sampleQueue = DispatchQueue(
             label: "com.thunderdisplay.capture.stream.\(streamID)",
             qos: .userInteractive
@@ -210,6 +214,7 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
     }
 
     public func stop() async {
+        statsLock.withLock { $0.isStopping = true }
         if let scStream = stream {
             try? await scStream.stopCapture()
             stream = nil
@@ -261,6 +266,10 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: any Error) {
-        onError("Capture stream #\(streamID) stopped: \(error.localizedDescription)")
+        let intentionallyStopping = statsLock.withLock { $0.isStopping }
+        guard !intentionallyStopping else { return }
+        let desc = error.localizedDescription
+        onError("Capture stream #\(streamID) stopped: \(desc)")
+        onStreamStopped?(streamID, desc)
     }
 }

@@ -4,6 +4,15 @@ All notable changes to **ThunderDisplay** from initial concept through the lates
 
 ---
 
+## [0.4.4] — 2026-12-05 — Host Screen-Lock / Wake Auto-Recovery (Zero Window Jump)
+- **Host Capture Auto-Recovery (`TDHostRecoveryPolicy`, `SessionControllers.swift`, `ScreenCapturePipeline.swift`)**:
+  - Fixed frozen extended monitors after Host Mac display sleep / screen lock → login unlock, where macOS WindowServer terminates active `ScreenCaptureKit` (`SCStream`) sessions.
+  - Added Host observers for `com.apple.screenIsLocked`, `com.apple.screenIsUnlocked`, `NSWorkspace.screensDidWakeNotification`, `NSWorkspace.didWakeNotification`, `NSWorkspace.sessionDidBecomeActiveNotification`, and `SCStreamDelegate.stream(_:didStopWithError:)`.
+  - **Zero Window Jump**: Preserves existing live `CGVirtualDisplay` instances in-place (recreating only if macOS dropped the display ID) and restarts only `SCStream` + `TDVideoEncoder` with bounded backoff retry (`0.45s → 1.0s → 2.0s`) + immediate keyframe & cursor tracker resume.
+- **Tests**: 17/17 executed PASS (`testHostRecoveryPolicyLockUnlockAndStreamStop` added).
+
+---
+
 ## [0.4.3] — 2026-12-05 — GPU `CALayer` Cursor Overlay (Mouse-less Display Hub Fix)
 - **GPU-Composited Retina Vector Cursor Overlay (`TDRemoteCursorOverlayView`, `TDRemoteCursorSprite`)**:
   - Solved invisible cursor on Display Hub Macs with no physical mouse attached (`IOHIDPointingEventDevice == 0`) or when another app is frontmost, where macOS WindowServer does not render the native OS cursor on `CGWarpMouseCursorPosition`.

@@ -84,16 +84,16 @@ public final class TDScreenCapturePipeline: NSObject, @unchecked Sendable, SCStr
     }
 
     public func start() async throws {
-        // Virtual displays can take 100-500ms to register with WindowServer after creation.
+        // Virtual displays (especially 3rd/4th displays during batch creation) can take 0.5-3s to appear in ScreenCaptureKit.
         var targetDisplay: SCDisplay?
-        for attempt in 0..<12 {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        for attempt in 0..<30 {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             if let found = content.displays.first(where: { $0.displayID == displayID }) {
                 targetDisplay = found
                 break
             }
-            if attempt < 11 {
-                try await Task.sleep(nanoseconds: 150_000_000)
+            if attempt < 29 {
+                try await Task.sleep(nanoseconds: 200_000_000)
             }
         }
 

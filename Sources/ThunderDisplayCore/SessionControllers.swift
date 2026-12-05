@@ -103,6 +103,7 @@ public final class TDHostController {
     public var isLocalSelfTestActive: Bool = false
     public var logs: [String] = []
 
+    private static let logger = Logger(subsystem: "io.github.sapiens77.thunderdisplay", category: "host")
     private let prefs: TDUserPreferences
     private var server: TDServer?
     private var activeControlConnection: TDConnection?
@@ -423,7 +424,11 @@ public final class TDHostController {
         let controlConn = activeControlConnection
         let channelLock = videoChannelLock
         var createdVirtualMap: [UInt16: CGDirectDisplayID] = [:]
+        var provisionedSpecs: [(index: Int, spec: TDMonitorSpec, displayID: CGDirectDisplayID)] = []
 
+        // Phase 1: Batch-create ALL N CGVirtualDisplay instances upfront so macOS WindowServer
+        // performs a single display reconfiguration pass instead of N cascading reconfigurations
+        // competing with active ScreenCaptureKit streams.
         for (index, spec) in monitors.enumerated() {
             do {
                 let vDisp = try virtualDisplayManager.createOrReplaceDisplay(for: spec, colorSpace: colorSpace) { [weak self] terminatedID in
@@ -432,23 +437,47 @@ public final class TDHostController {
                     }
                 }
                 createdVirtualMap[spec.streamID] = vDisp.displayID
+                provisionedSpecs.append((index, spec, vDisp.displayID))
                 appendLog("가상 모니터 생성: #\(spec.streamID + 1) \(spec.name) [\(spec.summaryLabel), \(colorSpace.shortTag)] (ID=\(vDisp.displayID))")
+            } catch {
+                appendLog("[Error] 가상 모니터 #\(spec.streamID + 1) 생성 실패: \(error.localizedDescription)")
+                let stoppedMsg = TDControlMessage.streamStopped(streamID: spec.streamID, reason: error.localizedDescription)
+                if let pkt = try? stoppedMsg.toPacket() {
+                    activeControlConnection?.send(pkt)
+                }
+            }
+        }
 
-                let encConfig = TDEncoderConfig(
-                    streamID: spec.streamID,
-                    width: Int32(spec.pixelWidth),
-                    height: Int32(spec.pixelHeight),
-                    fps: targetFPS,
-                    bitrateMbps: bitrateMbps,
-                    qualityProfile: qualityProfile,
-                    colorSpace: colorSpace
-                )
+        // Allow WindowServer to settle all newly created virtual displays together before starting capture.
+        if !provisionedSpecs.isEmpty {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
 
-                let sid = spec.streamID
-                let shouldCaptureAudio = audioStreamingEnabled && index == 0
+        // Phase 2: Start ScreenCaptureKit + VideoToolbox pipelines with transient-error retries.
+        for item in provisionedSpecs {
+            let index = item.index
+            let spec = item.spec
+            let displayID = item.displayID
+            let sid = spec.streamID
+            let shouldCaptureAudio = audioStreamingEnabled && index == 0
+
+            let encConfig = TDEncoderConfig(
+                streamID: sid,
+                width: Int32(spec.pixelWidth),
+                height: Int32(spec.pixelHeight),
+                fps: targetFPS,
+                bitrateMbps: bitrateMbps,
+                qualityProfile: qualityProfile,
+                colorSpace: colorSpace
+            )
+
+            var lastError: Error?
+            var startedPipeline: TDScreenCapturePipeline?
+
+            for attempt in 1...3 {
                 let pipeline = TDScreenCapturePipeline(
                     streamID: sid,
-                    displayID: vDisp.displayID,
+                    displayID: displayID,
                     encoderConfig: encConfig,
                     captureAudio: shouldCaptureAudio,
                     showsCursor: !hardwareCursorRelayEnabled,
@@ -474,8 +503,22 @@ public final class TDHostController {
                         }
                     }
                 )
+                do {
+                    try await pipeline.start()
+                    startedPipeline = pipeline
+                    lastError = nil
+                    break
+                } catch {
+                    lastError = error
+                    await pipeline.stop()
+                    appendLog("[Retry \(attempt)/3] 모니터 #\(sid + 1) 캡처 시작 대기: \(error.localizedDescription)")
+                    if attempt < 3 {
+                        try? await Task.sleep(nanoseconds: UInt64(attempt) * 500_000_000)
+                    }
+                }
+            }
 
-                try await pipeline.start()
+            if let pipeline = startedPipeline {
                 capturePipelines[sid] = pipeline
                 // Ensure a fresh keyframe arrives after dedicated video channel finishes binding.
                 Task { @MainActor [weak self] in
@@ -486,7 +529,7 @@ public final class TDHostController {
                 activeStreams[sid] = TDStreamLiveStats(
                     streamID: sid,
                     name: spec.name,
-                    virtualDisplayID: vDisp.displayID,
+                    virtualDisplayID: displayID,
                     resolutionText: spec.summaryLabel,
                     profileTag: "\(qualityProfile.shortTag) · \(colorSpace.shortTag)",
                     dedicatedChannelBound: isDedicated,
@@ -497,7 +540,7 @@ public final class TDHostController {
 
                 let startedMsg = TDControlMessage.streamStarted(
                     streamID: sid,
-                    virtualDisplayID: vDisp.displayID,
+                    virtualDisplayID: displayID,
                     width: spec.pixelWidth,
                     height: spec.pixelHeight,
                     fps: Double(targetFPS),
@@ -508,9 +551,10 @@ public final class TDHostController {
                 }
                 let audioNote = shouldCaptureAudio ? " + 오디오 48kHz" : ""
                 appendLog("스트림 #\(sid + 1) 전송 시작 (\(qualityProfile.shortTag) \(colorSpace.shortTag) \(bitrateMbps)Mbps @\(targetFPS)fps\(audioNote))")
-            } catch {
-                appendLog("[Error] 모니터 #\(spec.streamID + 1) 시작 실패: \(error.localizedDescription)")
-                let stoppedMsg = TDControlMessage.streamStopped(streamID: spec.streamID, reason: error.localizedDescription)
+            } else {
+                let errDesc = lastError?.localizedDescription ?? "Unknown capture start failure"
+                appendLog("[Error] 모니터 #\(sid + 1) 시작 실패: \(errDesc)")
+                let stoppedMsg = TDControlMessage.streamStopped(streamID: sid, reason: errDesc)
                 if let pkt = try? stoppedMsg.toPacket() {
                     activeControlConnection?.send(pkt)
                 }
@@ -893,6 +937,7 @@ public final class TDHostController {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
         let line = "[\(formatter.string(from: Date()))] \(message)"
+        Self.logger.notice("\(line, privacy: .public)")
         logs.append(line)
         if logs.count > 120 {
             logs.removeFirst(logs.count - 120)
@@ -978,6 +1023,7 @@ public final class TDClientController {
     public var receivedFrameCounts: [UInt16: UInt64] = [:]
     public var logs: [String] = []
 
+    private static let logger = Logger(subsystem: "io.github.sapiens77.thunderdisplay", category: "client")
     private let prefs: TDUserPreferences
     private var browser: TDPeerBrowser?
     private var controlConnection: TDConnection?
@@ -1541,6 +1587,7 @@ public final class TDClientController {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
         let line = "[\(formatter.string(from: Date()))] \(message)"
+        Self.logger.notice("\(line, privacy: .public)")
         logs.append(line)
         if logs.count > 120 {
             logs.removeFirst(logs.count - 120)

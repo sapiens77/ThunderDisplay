@@ -4,6 +4,19 @@ All notable changes to **ThunderDisplay** from initial concept through the lates
 
 ---
 
+## [0.4.6] — 2026-12-05 — 2-Phase Batch Provisioning for 3+ Extended Displays
+- **2-Phase Batch Virtual Display Provisioning (`SessionControllers.swift`)**:
+  - Fixed an issue where the 3rd extended display could drop out with 0 bytes during simultaneous 3-monitor startup due to cascading macOS WindowServer display reconfigurations.
+  - Phase 1 creates all `CGVirtualDisplay` instances in a single batch and settles once (`500ms`); Phase 2 starts each `TDScreenCapturePipeline` with up to 3 automatic backoff retries (`0.5s → 1.0s`).
+- **Extended `SCShareableContent` Discovery Window (`ScreenCapturePipeline.swift`)**:
+  - Expanded virtual display registration polling from `1.8s` (`12×150ms`) to `6.0s` (`30×200ms`) using `onScreenWindowsOnly: false`.
+- **Fallback Display Naming & Auto-Scrolling Unified Logs (`DisplayRenderer.swift`, `ContentView.swift`)**:
+  - Monitors with blank EDID names cleanly display as `External Display #N`.
+  - Added `os.Logger` diagnostic mirroring and automatic bottom-scrolling in `LogConsoleView`.
+- **Live Verified**: All 3 extended displays (`2560×1440` + `1920×1080` + `1600×1066`, `HEVC 4:4:4 · Display P3`) + primary ultrawide (`3440×1440`) simultaneously active on 3 dedicated Thunderbolt TCP channels (`18/18` unit tests PASS).
+
+---
+
 ## [0.4.5] — 2026-12-05 — Self-Connection Loop Guard & Mode Mutual Exclusion
 - **Self-Connection Loopback Guard (`NetworkInterfaces.swift`, `SessionControllers.swift`)**:
   - Added `TDNetworkInterfaceScanner.isSelfAddress(_:)` to hard-block Display Hub connections targeting loopback (`127.0.0.1`, `localhost`, `::1`), the local Mac's own active IPv4 interfaces (e.g. `10.99.40.1`), or the local Mac's own Bonjour hostname — preventing infinite self-connect / reconnect storms.

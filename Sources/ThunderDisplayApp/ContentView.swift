@@ -475,19 +475,27 @@ private struct LogConsoleView: View {
 
     var body: some View {
         GroupBox("실시간 로그") {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 3) {
-                    ForEach(Array(logs.enumerated()), id: \.offset) { _, line in
-                        Text(line)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 3) {
+                        ForEach(Array(logs.enumerated()), id: \.offset) { idx, line in
+                            Text(line)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .id(idx)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(6)
+                }
+                .frame(height: 130)
+                .onChange(of: logs.count) { _, newCount in
+                    if newCount > 0 {
+                        proxy.scrollTo(newCount - 1, anchor: .bottom)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(6)
             }
-            .frame(height: 130)
         }
     }
 }

@@ -43,11 +43,14 @@ public enum TDPhysicalDisplayScanner {
             let mmH = mmSize.height > 50 ? Double(mmSize.height) : 336.0
             let rotation = Int(CGDisplayRotation(displayID).rounded()) % 360
 
+            let rawName = screen.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayName = rawName.isEmpty ? "External Display #\(idx + 1)" : rawName
+
             specs.append(
                 TDMonitorSpec(
                     streamID: UInt16(idx),
                     remoteDisplayID: displayID,
-                    name: screen.localizedName,
+                    name: displayName,
                     pixelWidth: pixelW,
                     pixelHeight: pixelH,
                     logicalWidth: logicalW,

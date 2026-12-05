@@ -1,0 +1,416 @@
+import SwiftUI
+import ThunderDisplayCore
+
+struct ContentView: View {
+    @Binding var selectedMode: TDAppMode
+    var hostController: TDHostController
+    var clientController: TDClientController
+
+    var body: some View {
+        VStack(spacing: 0) {
+            headerBar
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if selectedMode == .host {
+                        HostDashboardView(controller: hostController)
+                    } else {
+                        ClientDashboardView(controller: clientController)
+                    }
+                }
+                .padding(20)
+            }
+        }
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "bolt.horizontal.circle.fill")
+                .font(.system(size: 26))
+                .foregroundStyle(.yellow)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text("ThunderDisplay")
+                        .font(.title2.bold())
+                    Text("v\(ThunderDisplayVersion.current)")
+                        .font(.caption.monospaced())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.secondary.opacity(0.18), in: Capsule())
+                }
+                Text("Thunderbolt Bridge 초저지연 멀티 가상 모니터 확장 (Host Mac ↔ Display Hub Mac)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Picker("모드", selection: $selectedMode) {
+                ForEach(TDAppMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 340)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .background(.ultraThinMaterial)
+    }
+}
+
+private struct HostDashboardView: View {
+    @Bindable var controller: TDHostController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            // 1. Permission & Virtual Display Support banner
+            HStack(spacing: 12) {
+                Label(
+                    TDVirtualDisplayManager.isSupported ? "CGVirtualDisplay 지원됨" : "CGVirtualDisplay 미지원",
+                    systemImage: TDVirtualDisplayManager.isSupported ? "checkmark.seal.fill" : "xmark.octagon.fill"
+                )
+                .foregroundStyle(TDVirtualDisplayManager.isSupported ? .green : .red)
+
+                Divider().frame(height: 16)
+
+                Label(
+                    controller.screenRecordingGranted ? "화면 기록 권한 허용됨" : "화면 기록 권한 필요",
+                    systemImage: controller.screenRecordingGranted ? "checkmark.shield.fill" : "exclamationmark.triangle.fill"
+                )
+                .foregroundStyle(controller.screenRecordingGranted ? .green : .orange)
+
+                Spacer()
+
+                if !controller.screenRecordingGranted {
+                    Button("권한 허용 열기") {
+                        controller.requestScreenRecordingPermission()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                }
+
+                Button("새로고침") {
+                    controller.refreshEnvironment()
+                }
+            }
+            .padding(12)
+            .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+
+            // 2. Host Control & Stream Quality
+            GroupBox("Host 송신 서버 제어") {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 12) {
+                        Button(controller.isListening ? "Host 서버 중지" : "Host 서버 시작") {
+                            if controller.isListening {
+                                controller.stopServer()
+                            } else {
+                                controller.startServer()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(controller.isListening ? .red : .accentColor)
+
+                        Button(controller.isLocalSelfTestActive ? "로컬 셀프테스트 중지" : "가상 모니터 1대 로컬 셀프테스트") {
+                            controller.toggleLocalSelfTest()
+                        }
+                        .buttonStyle(.bordered)
+
+                        Spacer()
+
+                        Text(controller.statusMessage)
+                            .font(.callout.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Divider()
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 16) {
+                            Picker("화질 프로파일", selection: $controller.qualityProfile) {
+                                ForEach(TDQualityProfile.allCases) { profile in
+                                    Text(profile.displayName).tag(profile)
+                                }
+                            }
+                            .frame(maxWidth: 360)
+
+                            Picker("FPS", selection: $controller.targetFPS) {
+                                Text("60 fps").tag(60)
+                                Text("90 fps").tag(90)
+                                Text("120 fps").tag(120)
+                            }
+                            .frame(width: 115)
+
+                            Spacer()
+
+                            if !controller.activeStreams.isEmpty {
+                                Button("설정 즉시 적용") {
+                                    controller.applySettingsAndRestartStreams()
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                        }
+
+                        HStack {
+                            Text("비트레이트:")
+                            Slider(value: Binding(
+                                get: { Double(controller.bitrateMbps) },
+                                set: { controller.bitrateMbps = Int($0) }
+                            ), in: 20...350, step: 10)
+                            .frame(width: 240)
+                            Text("\(controller.bitrateMbps) Mbps")
+                                .font(.body.monospacedDigit().bold())
+                                .frame(width: 78, alignment: .trailing)
+                            Text("(TB4 직결 150~250 Mbps 권장 · Wi-Fi 25~40 Mbps)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(8)
+            }
+
+            // 3. Network Interfaces (Thunderbolt Bridge highlighted)
+            GroupBox("네트워크 인터페이스 (Display Hub에서 아래 IP로 연결하거나 Bonjour 자동 탐색)") {
+                VStack(alignment: .leading, spacing: 6) {
+                    if controller.localInterfaces.isEmpty {
+                        Text("활성 IPv4 인터페이스가 없습니다.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(controller.localInterfaces) { iface in
+                            HStack {
+                                Text(iface.displayLabel)
+                                    .font(.body.monospaced())
+                                    .foregroundStyle(iface.isThunderboltBridge ? .primary : .secondary)
+                                Spacer()
+                                if iface.isThunderboltBridge {
+                                    Text("권장 (초고속 직결)")
+                                        .font(.caption.bold())
+                                        .foregroundStyle(.green)
+                                }
+                                Button("IP 복사") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(iface.address, forType: .string)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                }
+                .padding(8)
+            }
+
+            // 4. Connected Client & Active Virtual Displays
+            GroupBox("활성 가상 모니터 스트림 (\(controller.activeStreams.count)대)") {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let clientName = controller.connectedClientName {
+                        Text("연결된 출력 허브: \(clientName)")
+                            .font(.callout.bold())
+                            .foregroundStyle(.green)
+                    } else {
+                        Text("Display Hub Mac이 연결되면 물려 있는 물리 모니터 스펙대로 가상 모니터가 자동 생성됩니다.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    ForEach(controller.activeStreams.values.sorted(by: { $0.streamID < $1.streamID })) { stat in
+                        HStack {
+                            Image(systemName: "display")
+                                .foregroundStyle(.blue)
+                            VStack(alignment: .leading) {
+                                HStack(spacing: 6) {
+                                    Text("가상 모니터 #\(stat.streamID + 1) — \(stat.name)")
+                                        .font(.headline)
+                                    Text(stat.profileTag)
+                                        .font(.caption2.monospaced().bold())
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 2)
+                                        .background(.blue.opacity(0.18), in: Capsule())
+                                    if stat.dedicatedChannelBound {
+                                        Text("⚡ 독립 채널")
+                                            .font(.caption2.bold())
+                                            .foregroundStyle(.green)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 2)
+                                            .background(.green.opacity(0.16), in: Capsule())
+                                    }
+                                }
+                                Text("\(stat.resolutionText)  |  CGDisplayID: \(stat.virtualDisplayID)")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            VStack(alignment: .trailing) {
+                                Text(String(format: "%.1f fps  |  %.1f Mbps", stat.fps, stat.mbps))
+                                    .font(.callout.monospacedDigit().bold())
+                                Text("누적 프레임: \(stat.totalFrames)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(8)
+                        .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+                .padding(8)
+            }
+
+            LogConsoleView(logs: controller.logs)
+        }
+    }
+}
+
+private struct ClientDashboardView: View {
+    @Bindable var controller: TDClientController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            // 1. Host Connection Panel
+            GroupBox("Host Mac 연결") {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        TextField("Host IP (예: 10.99.40.1 또는 169.254.x.x)", text: $controller.manualHostIP)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.body.monospaced())
+
+                        TextField("포트", value: $controller.port, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 80)
+
+                        if case .ready = controller.connectionState {
+                            Button("연결 해제") {
+                                controller.disconnect()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.red)
+                        } else {
+                            Button("수동 연결") {
+                                controller.connectManual()
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+
+                    if !controller.discoveredPeers.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("자동 검색된 Host Mac (Bonjour):")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            ForEach(controller.discoveredPeers) { peer in
+                                HStack {
+                                    Image(systemName: "desktopcomputer")
+                                    Text(peer.name)
+                                        .font(.body.bold())
+                                    Spacer()
+                                    Button("원클릭 연결") {
+                                        controller.connect(to: peer)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                }
+                                .padding(6)
+                                .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 16) {
+                        Toggle("전체화면 오버레이", isOn: $controller.fullscreenOverlayMode)
+                        Toggle("자동 재연결", isOn: $controller.autoReconnectEnabled)
+                        Toggle("미니 상태 HUD", isOn: $controller.showMiniHUD)
+
+                        Spacer()
+
+                        if case .ready = controller.connectionState {
+                            Button(controller.overlaysVisible ? "오버레이 일시 숨김" : "오버레이 다시 표시") {
+                                controller.toggleOverlaysVisibility()
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+
+                    HStack {
+                        Text("상태: \(controller.statusMessage)")
+                            .font(.callout.monospaced())
+                        Spacer()
+                        if case .ready = controller.connectionState {
+                            Text(String(format: "수신 %.1f Mbps  |  RTT %.1f ms", controller.rxMbps, controller.rttMs))
+                                .font(.callout.monospacedDigit().bold())
+                                .foregroundStyle(.green)
+                        }
+                    }
+
+                    Text("단축키: ⌘+⌥+⇧+Esc (오버레이 토글)  |  ⌘+⌥+⇧+H (미니 HUD 토글)  |  모니터 추가 연결 시 자동 핫플러그 확장")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(8)
+            }
+
+            // 2. Local Physical Monitors on Display Hub Mac
+            GroupBox("이 Mac(Display Hub)에 연결된 물리 모니터 (\(controller.localMonitors.count)대)") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("체크된 모니터들이 Host Mac의 확장 가상 모니터로 1:1 매핑됩니다.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("모니터 재스캔") {
+                            controller.rescanPhysicalMonitors()
+                        }
+                    }
+
+                    ForEach(controller.localMonitors) { monitor in
+                        HStack {
+                            Toggle(isOn: Binding(
+                                get: { monitor.enabled },
+                                set: { _ in controller.toggleMonitor(streamID: monitor.streamID) }
+                            )) {
+                                VStack(alignment: .leading) {
+                                    Text("모니터 #\(monitor.streamID + 1) — \(monitor.name)")
+                                        .font(.headline)
+                                    Text("\(monitor.summaryLabel)  |  DisplayID: \(monitor.remoteDisplayID)")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            if let count = controller.receivedFrameCounts[monitor.streamID], count > 0 {
+                                Text("수신 \(count) frames")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                        .padding(8)
+                        .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+                .padding(8)
+            }
+
+            LogConsoleView(logs: controller.logs)
+        }
+    }
+}
+
+private struct LogConsoleView: View {
+    let logs: [String]
+
+    var body: some View {
+        GroupBox("실시간 로그") {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 3) {
+                    ForEach(Array(logs.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(6)
+            }
+            .frame(height: 130)
+        }
+    }
+}

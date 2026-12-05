@@ -1,0 +1,365 @@
+import Foundation
+
+public enum TDPacketType: UInt8, Sendable, Equatable {
+    case control = 1
+    case videoFormat = 2
+    case videoFrame = 3
+    case ping = 4
+    case pong = 5
+}
+
+public struct TDFrameFlags: OptionSet, Sendable, Equatable {
+    public let rawValue: UInt8
+    public init(rawValue: UInt8) { self.rawValue = rawValue }
+
+    public static let keyframe = TDFrameFlags(rawValue: 1 << 0)
+    public static let hevc = TDFrameFlags(rawValue: 1 << 1)
+}
+
+public enum TDProtocolError: Error, LocalizedError, Equatable {
+    case truncatedHeader
+    case invalidMagic(UInt32)
+    case unknownPacketType(UInt8)
+    case payloadTooLarge(UInt32)
+    case invalidVideoFormatPayload
+
+    public var errorDescription: String? {
+        switch self {
+        case .truncatedHeader:
+            return "Packet header is shorter than 16 bytes."
+        case .invalidMagic(let magic):
+            return String(format: "Invalid packet magic: 0x%08X", magic)
+        case .unknownPacketType(let raw):
+            return "Unknown packet type: \(raw)"
+        case .payloadTooLarge(let size):
+            return "Payload exceeds maximum allowed size: \(size) bytes"
+        case .invalidVideoFormatPayload:
+            return "Malformed video format parameter set payload."
+        }
+    }
+}
+
+/// 16-byte big-endian fixed wire header for ThunderDisplay.
+public struct TDFrameHeader: Sendable, Equatable {
+    public static let byteSize = 16
+    public static let magic: UInt32 = 0x5444_5350 // "TDSP"
+    public static let maxPayloadSize: UInt32 = 32 * 1024 * 1024 // 32 MB
+
+    public var type: TDPacketType
+    public var flags: TDFrameFlags
+    public var streamID: UInt16
+    public var payloadLength: UInt32
+    public var timestampMs: UInt32
+
+    public init(
+        type: TDPacketType,
+        flags: TDFrameFlags = [],
+        streamID: UInt16 = 0,
+        payloadLength: UInt32,
+        timestampMs: UInt32 = TDMonotonicClock.milliseconds()
+    ) {
+        self.type = type
+        self.flags = flags
+        self.streamID = streamID
+        self.payloadLength = payloadLength
+        self.timestampMs = timestampMs
+    }
+
+    public func serialize() -> Data {
+        var data = Data(capacity: Self.byteSize)
+        data.appendBigEndian(Self.magic)
+        data.append(type.rawValue)
+        data.append(flags.rawValue)
+        data.appendBigEndian(streamID)
+        data.appendBigEndian(payloadLength)
+        data.appendBigEndian(timestampMs)
+        return data
+    }
+
+    public static func deserialize(from data: Data) throws -> TDFrameHeader {
+        guard data.count >= Self.byteSize else {
+            throw TDProtocolError.truncatedHeader
+        }
+        let magic = data.readBigEndianUInt32(at: 0)
+        guard magic == Self.magic else {
+            throw TDProtocolError.invalidMagic(magic)
+        }
+        let rawType = data[data.startIndex + 4]
+        guard let packetType = TDPacketType(rawValue: rawType) else {
+            throw TDProtocolError.unknownPacketType(rawType)
+        }
+        let flags = TDFrameFlags(rawValue: data[data.startIndex + 5])
+        let streamID = data.readBigEndianUInt16(at: 6)
+        let payloadLength = data.readBigEndianUInt32(at: 8)
+        guard payloadLength <= Self.maxPayloadSize else {
+            throw TDProtocolError.payloadTooLarge(payloadLength)
+        }
+        let timestampMs = data.readBigEndianUInt32(at: 12)
+        return TDFrameHeader(
+            type: packetType,
+            flags: flags,
+            streamID: streamID,
+            payloadLength: payloadLength,
+            timestampMs: timestampMs
+        )
+    }
+}
+
+public struct TDPacket: Sendable, Equatable {
+    public let header: TDFrameHeader
+    public let payload: Data
+
+    public init(header: TDFrameHeader, payload: Data) {
+        self.header = header
+        self.payload = payload
+    }
+
+    public init(
+        type: TDPacketType,
+        flags: TDFrameFlags = [],
+        streamID: UInt16 = 0,
+        payload: Data,
+        timestampMs: UInt32 = TDMonotonicClock.milliseconds()
+    ) {
+        self.header = TDFrameHeader(
+            type: type,
+            flags: flags,
+            streamID: streamID,
+            payloadLength: UInt32(payload.count),
+            timestampMs: timestampMs
+        )
+        self.payload = payload
+    }
+
+    public func toWireData() -> Data {
+        var wire = Data(capacity: TDFrameHeader.byteSize + payload.count)
+        wire.append(header.serialize())
+        wire.append(payload)
+        return wire
+    }
+}
+
+public struct TDMonitorSpec: Codable, Sendable, Equatable, Identifiable {
+    public var id: UInt16 { streamID }
+    public var streamID: UInt16
+    public var remoteDisplayID: UInt32
+    public var name: String
+    public var pixelWidth: Int
+    public var pixelHeight: Int
+    public var logicalWidth: Int
+    public var logicalHeight: Int
+    public var scaleFactor: Double
+    public var refreshRate: Double
+    public var enabled: Bool
+    public var sizeMillimetersWidth: Double
+    public var sizeMillimetersHeight: Double
+
+    public init(
+        streamID: UInt16,
+        remoteDisplayID: UInt32,
+        name: String,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        logicalWidth: Int,
+        logicalHeight: Int,
+        scaleFactor: Double,
+        refreshRate: Double,
+        enabled: Bool = true,
+        sizeMillimetersWidth: Double = 597.0,
+        sizeMillimetersHeight: Double = 336.0
+    ) {
+        self.streamID = streamID
+        self.remoteDisplayID = remoteDisplayID
+        self.name = name
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.logicalWidth = logicalWidth
+        self.logicalHeight = logicalHeight
+        self.scaleFactor = scaleFactor
+        self.refreshRate = refreshRate
+        self.enabled = enabled
+        self.sizeMillimetersWidth = sizeMillimetersWidth
+        self.sizeMillimetersHeight = sizeMillimetersHeight
+    }
+
+    public var isHiDPI: Bool {
+        scaleFactor >= 1.5 || (pixelWidth >= logicalWidth * 2 && logicalWidth > 0)
+    }
+
+    public var summaryLabel: String {
+        let hz = Int(refreshRate.rounded())
+        if isHiDPI {
+            return "\(logicalWidth)×\(logicalHeight) HiDPI (\(pixelWidth)×\(pixelHeight)) @\(hz)Hz"
+        }
+        return "\(pixelWidth)×\(pixelHeight) @\(hz)Hz"
+    }
+}
+
+public enum TDQualityProfile: String, Codable, Sendable, Equatable, CaseIterable, Identifiable {
+    case crisp444 = "crisp444"
+    case studio44410 = "studio44410"
+    case vivid10Bit = "vivid10Bit"
+    case balanced = "balanced"
+    case h264Fast = "h264Fast"
+
+    public var id: String { rawValue }
+
+    public var codec: TDVideoCodec {
+        self == .h264Fast ? .h264 : .hevc
+    }
+
+    public var displayName: String {
+        switch self {
+        case .crisp444:
+            return "HEVC 4:4:4 (칼선명 텍스트 · TB4 권장)"
+        case .studio44410:
+            return "HEVC 10-bit 4:4:4 (스튜디오 최고화질)"
+        case .vivid10Bit:
+            return "HEVC 10-bit 4:2:0 (광색역/저대역)"
+        case .balanced:
+            return "HEVC 8-bit 4:2:0 (Wi-Fi/호환)"
+        case .h264Fast:
+            return "H.264 High (구형 호환)"
+        }
+    }
+
+    public var shortTag: String {
+        switch self {
+        case .crisp444: return "HEVC 4:4:4"
+        case .studio44410: return "HEVC 10b 4:4:4"
+        case .vivid10Bit: return "HEVC 10-bit"
+        case .balanced: return "HEVC 4:2:0"
+        case .h264Fast: return "H.264"
+        }
+    }
+}
+
+public enum TDControlMessage: Codable, Sendable, Equatable {
+    case hello(role: String, hostName: String, version: String, protocolVersion: UInt32)
+    case monitorInventory(monitors: [TDMonitorSpec])
+    case bindVideoStream(streamID: UInt16)
+    case streamStarted(streamID: UInt16, virtualDisplayID: UInt32, width: Int, height: Int, fps: Double, bitrateMbps: Int)
+    case streamStopped(streamID: UInt16, reason: String)
+    case requestKeyframe(streamID: UInt16)
+    case updateConfig(bitrateMbps: Int, targetFPS: Int, useHEVC: Bool, qualityProfile: TDQualityProfile? = nil)
+
+    public func toPacket() throws -> TDPacket {
+        let data = try JSONEncoder().encode(self)
+        return TDPacket(type: .control, payload: data)
+    }
+
+    public static func from(packet: TDPacket) throws -> TDControlMessage {
+        try JSONDecoder().decode(TDControlMessage.self, from: packet.payload)
+    }
+}
+
+public enum TDVideoCodec: UInt8, Sendable, Equatable {
+    case h264 = 0
+    case hevc = 1
+}
+
+/// Compact binary container for HEVC (VPS/SPS/PPS) or H.264 (SPS/PPS) parameter sets.
+/// Layout: [codec:1B][width:4B][height:4B][nalHeaderLen:1B][count:1B] + count * ([len:2B][bytes])
+public struct TDVideoFormatPayload: Sendable, Equatable {
+    public let codec: TDVideoCodec
+    public let width: UInt32
+    public let height: UInt32
+    public let nalUnitHeaderLength: UInt8
+    public let parameterSets: [Data]
+
+    public init(
+        codec: TDVideoCodec,
+        width: UInt32,
+        height: UInt32,
+        nalUnitHeaderLength: UInt8 = 4,
+        parameterSets: [Data]
+    ) {
+        self.codec = codec
+        self.width = width
+        self.height = height
+        self.nalUnitHeaderLength = nalUnitHeaderLength
+        self.parameterSets = parameterSets
+    }
+
+    public func serialize() -> Data {
+        var data = Data()
+        data.append(codec.rawValue)
+        data.appendBigEndian(width)
+        data.appendBigEndian(height)
+        data.append(nalUnitHeaderLength)
+        data.append(UInt8(min(parameterSets.count, Int(UInt8.max))))
+        for ps in parameterSets.prefix(Int(UInt8.max)) {
+            data.appendBigEndian(UInt16(ps.count))
+            data.append(ps)
+        }
+        return data
+    }
+
+    public static func deserialize(from data: Data) throws -> TDVideoFormatPayload {
+        guard data.count >= 11 else {
+            throw TDProtocolError.invalidVideoFormatPayload
+        }
+        guard let codec = TDVideoCodec(rawValue: data[data.startIndex]) else {
+            throw TDProtocolError.invalidVideoFormatPayload
+        }
+        let width = data.readBigEndianUInt32(at: 1)
+        let height = data.readBigEndianUInt32(at: 5)
+        let nalHeaderLen = data[data.startIndex + 9]
+        let count = Int(data[data.startIndex + 10])
+        var offset = 11
+        var sets: [Data] = []
+        sets.reserveCapacity(count)
+        for _ in 0..<count {
+            guard offset + 2 <= data.count else {
+                throw TDProtocolError.invalidVideoFormatPayload
+            }
+            let len = Int(data.readBigEndianUInt16(at: offset))
+            offset += 2
+            guard offset + len <= data.count else {
+                throw TDProtocolError.invalidVideoFormatPayload
+            }
+            let start = data.startIndex + offset
+            sets.append(Data(data[start..<(start + len)]))
+            offset += len
+        }
+        return TDVideoFormatPayload(
+            codec: codec,
+            width: width,
+            height: height,
+            nalUnitHeaderLength: nalHeaderLen,
+            parameterSets: sets
+        )
+    }
+}
+
+public enum TDMonotonicClock {
+    public static func milliseconds() -> UInt32 {
+        let nanos = DispatchTime.now().uptimeNanoseconds
+        return UInt32(truncatingIfNeeded: nanos / 1_000_000)
+    }
+}
+
+extension Data {
+    mutating func appendBigEndian(_ value: UInt16) {
+        var be = value.bigEndian
+        Swift.withUnsafeBytes(of: &be) { append(contentsOf: $0) }
+    }
+
+    mutating func appendBigEndian(_ value: UInt32) {
+        var be = value.bigEndian
+        Swift.withUnsafeBytes(of: &be) { append(contentsOf: $0) }
+    }
+
+    func readBigEndianUInt16(at offset: Int) -> UInt16 {
+        let base = startIndex + offset
+        return (UInt16(self[base]) << 8) | UInt16(self[base + 1])
+    }
+
+    func readBigEndianUInt32(at offset: Int) -> UInt32 {
+        let base = startIndex + offset
+        return (UInt32(self[base]) << 24)
+            | (UInt32(self[base + 1]) << 16)
+            | (UInt32(self[base + 2]) << 8)
+            | UInt32(self[base + 3])
+    }
+}

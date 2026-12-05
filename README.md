@@ -1,0 +1,120 @@
+# ⚡ ThunderDisplay
+
+**Turn a spare Mac into a multi-monitor 40Gbps Thunderbolt Display Hub — bypass Apple Silicon external display limits and run 5–6+ monitors as a single native macOS desktop.**
+
+[한국어 문서 (Korean)](README.ko.md)
+
+![Platform](https://img.shields.io/badge/platform-macOS%2015%2B%20(Apple%20Silicon)-black?logo=apple)
+![Swift](https://img.shields.io/badge/Swift-6.0-orange?logo=swift)
+![License](https://img.shields.io/badge/license-MIT-blue)
+![Version](https://img.shields.io/badge/version-0.2.2-brightgreen)
+
+---
+
+## Why ThunderDisplay?
+
+Apple Silicon Mac minis (M4 / M4 Pro) are limited to **3 physical external displays** — and once you plug in an external SSD and a second Mac, your ports are full.
+
+**ThunderDisplay** uses macOS's `CGVirtualDisplay` + `ScreenCaptureKit` + Apple Silicon `VideoToolbox` (**HEVC 4:4:4 & 10-bit 4:4:4**) + Zero-Copy `IOSurface` rendering over **Thunderbolt Bridge (40 Gb/s)** to turn a second Mac into a **1:N multi-monitor display hub**:
+
+```text
+[Host Mac (Primary)] ──────── 40Gbps Thunderbolt Bridge ──────── [Display Hub Mac (Secondary)]
+ ├─ HDMI    : Physical Monitor #1                                 ├─ TB #1 : Thunderbolt Link
+ ├─ TB #1   : Physical Monitor #2                                 ├─ TB #2 : Physical Monitor #3 ◀─ Virtual #3
+ ├─ TB #2   : External NVMe SSD                                   ├─ TB #3 : Physical Monitor #4 ◀─ Virtual #4
+ ├─ TB #3   : Thunderbolt Bridge (10.99.40.1) ──────────────────▶ └─ HDMI  : Physical Monitor #5 ◀─ Virtual #5
+ └─ Software: Auto-spawns Virtual Displays #3, #4, #5
+              (Single unified macOS desktop — use your primary mouse & keyboard across all 5 displays!)
+```
+
+### Key Features
+- **1:N Automatic Multi-Monitor Hub**: Plug 1, 2, or 3 physical monitors into your Display Hub Mac — ThunderDisplay automatically reports their exact resolutions, HiDPI scaling, and refresh rates, and spawns matching virtual displays on the Host Mac.
+- **Razor-Sharp Text (`HEVC 4:4:4` & `10-bit 4:4:4`)**: Captures `32BGRA` straight into Apple Silicon's hardware `HEVC Main 4:4:4` encoder with zero chroma subsampling blur.
+- **Dedicated Per-Display TCP Channels**: Each extended monitor streams over its own dedicated low-latency TCP socket (`TCP_NODELAY`, `interactiveVideo` QoS), eliminating Head-of-Line blocking even across multiple 4K displays.
+- **Zero-Copy `IOSurface` Rendering (~1ms Decode)**: Replaces `AVSampleBufferDisplayLayer` playback buffering with direct `VTDecompressionSession` synchronous hardware decoding into an `IOSurface`-backed `CALayer` (Latest-Frame-Wins Mailbox).
+- **Hot-Plug & Auto-Reconnect**: Plugging a new monitor into the Display Hub Mac automatically expands the Host Mac's desktop within 1 second. Survives sleep/wake and cable reconnects.
+- **Clean Dual-Mode App (`~1.6 MB`)**: Single native Swift app runs as both **Host Mac (Sender)** and **Display Hub (Receiver)**, with local cursor hiding on the Display Hub and a toggleable mini stats HUD.
+
+---
+
+## Real-World Benchmarks (Apple M4 ↔ Apple M4 over Thunderbolt 4 Bridge)
+
+| Metric | Wi-Fi + VPN | ⚡ Thunderbolt Bridge (40 Gb/s) |
+|---|---:|---:|
+| Ping RTT (avg / min) | 32.6 ms / 6.9 ms | **0.44 ms / 0.36 ms** |
+| Network Jitter (stddev) | 20.1 ms | **0.06 ms** |
+| Hardware Decode (`HEVC 10-bit 4:4:4` → `IOSurface`) | — | **1.07 ms / frame** |
+| Hardware Decode (`HEVC 4:2:0` → `IOSurface`) | — | **0.96 ms / frame** |
+| Recommended Bitrate | 25–40 Mbps | **150–250 Mbps** |
+
+---
+
+## Quick Start
+
+### Requirements
+- Two Macs running **macOS 15+** (Apple Silicon recommended)
+- A **Thunderbolt 3 / 4 / 5 or USB4 (40 Gb/s)** cable connected between the **rear** Thunderbolt ports of both Macs *(front USB-C ports on Mac mini M4 are USB 3 only and do not support Thunderbolt Bridge)*
+
+### 1. Build the `.app` Bundle
+```bash
+git clone https://github.com/sapiens77/ThunderDisplay.git
+cd ThunderDisplay
+./scripts/build_app.sh
+```
+The signed app bundle is created at `dist/ThunderDisplay.app`. Copy the same `ThunderDisplay.app` to both Macs.
+
+> **Tip (Persistent Screen Recording Permission):** `build_app.sh` automatically signs using your keychain's `Apple Development` or `Developer ID Application` certificate if available, so macOS Screen Recording permission stays intact across rebuilds.
+
+### 2. Configure Thunderbolt Bridge (One-Time)
+On both Macs, open **System Settings → Network → Thunderbolt Bridge**:
+- **Host Mac**: Manual IP `10.99.40.1`, Subnet Mask `255.255.255.0` (or use link-local `169.254.x.x`)
+- **Display Hub Mac**: Manual IP `10.99.40.2`, Subnet Mask `255.255.255.0`
+
+### 3. Run & Connect
+1. **On Host Mac**:
+   - Launch `ThunderDisplay.app` → select **Host Mac (Sender)**
+   - Grant **Screen & System Audio Recording** permission when prompted
+   - Click **Host 서버 시작 (Start Host)** (default `HEVC 4:4:4`, `150 Mbps`, `60 fps`)
+2. **On Display Hub Mac**:
+   - Launch `ThunderDisplay.app` → select **Display Hub (Receiver)**
+   - Enter the Host's Thunderbolt Bridge IP (`10.99.40.1`) or click the Bonjour peer → **Connect**
+   - Arrange your displays in **Host Mac → System Settings → Displays**!
+
+### CLI Automation (Optional)
+```bash
+# Start Host automatically
+open -n ThunderDisplay.app --args --mode host --port 59100 --auto-start
+
+# Start Display Hub and connect over Thunderbolt Bridge
+open -n ThunderDisplay.app --args --mode client --host 10.99.40.1 --port 59100 --auto-start
+```
+
+---
+
+## Keyboard Shortcuts (Display Hub Mac)
+
+| Shortcut | Action |
+|---|---|
+| `⌘ + ⌥ + ⇧ + Esc` | Toggle fullscreen overlay visibility (access Display Hub Mac locally) |
+| `⌘ + ⌥ + ⇧ + H` | Toggle compact live performance HUD (FPS, Mbps, RTT) |
+
+---
+
+## Troubleshooting
+
+- **Mouse moves onto the Display Hub screen, but clicking does nothing?**
+  Disable **Universal Control** on the Host Mac: **System Settings → Displays → Advanced... → turn OFF "Allow your pointer and keyboard to move between any nearby Mac or iPad."** Otherwise macOS intercepts the cursor at the screen edge and hands it to the secondary Mac instead of your virtual display.
+- **Thunderbolt Bridge shows `inactive`?**
+  Make sure you are using a certified Thunderbolt/USB4 cable (with the ⚡ icon) plugged into the **rear** Thunderbolt ports on both Macs, and replug once after wake if needed.
+
+---
+
+## Roadmap
+- [x] `v0.2.x`: `CGVirtualDisplay` 1:N hub, `HEVC 4:4:4` & `10-bit 4:4:4`, dedicated TCP streams, hot-plug, auto-reconnect, local cursor hiding, mini HUD
+- [ ] `v0.3.0`: Launch at Login (`SMAppService`), Display P3 wide color gamut, optional System Audio streaming (`ScreenCaptureKit` → `AVAudioEngine`), portrait/pivot display rotation sync
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

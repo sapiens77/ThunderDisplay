@@ -1,0 +1,1107 @@
+import Foundation
+import AppKit
+import CoreGraphics
+import Network
+import Observation
+import os
+
+public struct TDStreamLiveStats: Sendable, Equatable, Identifiable {
+    public var id: UInt16 { streamID }
+    public let streamID: UInt16
+    public let name: String
+    public let virtualDisplayID: CGDirectDisplayID
+    public let resolutionText: String
+    public var profileTag: String
+    public var dedicatedChannelBound: Bool
+    public var fps: Double
+    public var mbps: Double
+    public var totalFrames: UInt64
+}
+
+/// Host Mac session controller: accepts control + per-display dedicated TCP video channels,
+/// creates matching virtual displays via CGVirtualDisplay, captures via ScreenCaptureKit,
+/// and encodes via VideoToolbox (including HEVC 4:4:4 & 10-bit 4:4:4).
+@MainActor
+@Observable
+public final class TDHostController {
+    public var isListening: Bool = false
+    public var port: UInt16 {
+        didSet { prefs.hostPort = port }
+    }
+    public var bitrateMbps: Int {
+        didSet { prefs.hostBitrateMbps = bitrateMbps }
+    }
+    public var targetFPS: Int {
+        didSet { prefs.hostTargetFPS = targetFPS }
+    }
+    public var qualityProfile: TDQualityProfile {
+        didSet { prefs.hostQualityProfile = qualityProfile }
+    }
+
+    public var statusMessage: String = "대기 중"
+    public var connectedClientName: String? = nil
+    public var clientMonitors: [TDMonitorSpec] = []
+    public var activeStreams: [UInt16: TDStreamLiveStats] = [:]
+    public var localInterfaces: [TDNetworkInterfaceInfo] = []
+    public var screenRecordingGranted: Bool = false
+    public var isLocalSelfTestActive: Bool = false
+    public var logs: [String] = []
+
+    private let prefs: TDUserPreferences
+    private var server: TDServer?
+    private var activeControlConnection: TDConnection?
+    private var pendingConnections: [UUID: TDConnection] = [:]
+    private let videoChannelLock = OSAllocatedUnfairLock(initialState: [UInt16: TDConnection]())
+    private let virtualDisplayManager = TDVirtualDisplayManager()
+    private var capturePipelines: [UInt16: TDScreenCapturePipeline] = [:]
+    private var selfTestWindow: TDDisplayRenderWindow?
+    private var statsTimer: Timer?
+    private var prevSnapshots: [UInt16: (frames: UInt64, bytes: UInt64, time: Date)] = [:]
+
+    public init(preferences: TDUserPreferences = .shared) {
+        self.prefs = preferences
+        self.port = preferences.hostPort
+        self.bitrateMbps = preferences.hostBitrateMbps
+        self.targetFPS = preferences.hostTargetFPS
+        self.qualityProfile = preferences.hostQualityProfile
+        refreshEnvironment()
+    }
+
+    public func refreshEnvironment() {
+        localInterfaces = TDNetworkInterfaceScanner.activeIPv4Interfaces()
+        screenRecordingGranted = CGPreflightScreenCaptureAccess()
+    }
+
+    public func requestScreenRecordingPermission() {
+        let granted = CGRequestScreenCaptureAccess()
+        screenRecordingGranted = granted
+        if !granted {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                NSWorkspace.shared.open(url)
+            }
+            appendLog("시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 기록에서 ThunderDisplay를 허용해 주세요.")
+        } else {
+            appendLog("화면 기록 권한 확인 완료.")
+        }
+    }
+
+    public func startServer() {
+        guard !isListening else { return }
+        refreshEnvironment()
+        do {
+            let srv = try TDServer(port: port, advertiseBonjour: true)
+            srv.onStateChange = { [weak self] msg in
+                Task { @MainActor in
+                    self?.statusMessage = msg
+                    self?.appendLog("[Server] \(msg)")
+                }
+            }
+            srv.onNewConnection = { [weak self] conn in
+                Task { @MainActor in
+                    self?.acceptIncomingConnection(conn)
+                }
+            }
+            srv.start()
+            server = srv
+            isListening = true
+            startStatsTimer()
+            appendLog("Host 서버 시작 (포트 \(port), \(qualityProfile.shortTag) \(bitrateMbps)Mbps @\(targetFPS)fps)")
+        } catch {
+            statusMessage = "서버 시작 실패: \(error.localizedDescription)"
+            appendLog("[Error] \(error.localizedDescription)")
+        }
+    }
+
+    public func stopServer() {
+        Task {
+            await stopAllStreams()
+            closeAllVideoChannels()
+            activeControlConnection?.onStateChange = nil
+            activeControlConnection?.onPacket = nil
+            activeControlConnection?.cancel()
+            activeControlConnection = nil
+            for (_, p) in pendingConnections { p.cancel() }
+            pendingConnections.removeAll()
+            server?.stop()
+            server = nil
+            statsTimer?.invalidate()
+            statsTimer = nil
+            isListening = false
+            connectedClientName = nil
+            clientMonitors = []
+            statusMessage = "중지됨"
+            appendLog("Host 서버 중지.")
+        }
+    }
+
+    /// Accepts both primary control connections and per-display dedicated video TCP connections.
+    private func acceptIncomingConnection(_ conn: TDConnection) {
+        let connID = conn.id
+        pendingConnections[connID] = conn
+
+        conn.onStateChange = { [weak self] state in
+            Task { @MainActor in
+                guard let self else { return }
+                switch state {
+                case .failed(let reason):
+                    if self.pendingConnections.removeValue(forKey: connID) != nil {
+                        self.appendLog("대기 연결 오류: \(reason)")
+                    } else if self.activeControlConnection?.id == connID {
+                        self.appendLog("Control 연결 오류: \(reason)")
+                        await self.handleControlDisconnected(for: connID)
+                    } else {
+                        self.removeVideoChannel(matching: connID)
+                    }
+                case .cancelled:
+                    if self.pendingConnections.removeValue(forKey: connID) != nil {
+                        return
+                    } else if self.activeControlConnection?.id == connID {
+                        self.appendLog("Control 연결 종료.")
+                        await self.handleControlDisconnected(for: connID)
+                    } else {
+                        self.removeVideoChannel(matching: connID)
+                    }
+                default:
+                    break
+                }
+            }
+        }
+
+        conn.onPacket = { [weak self] packet in
+            Task { @MainActor in
+                await self?.routeIncomingPacket(packet, from: conn)
+            }
+        }
+
+        conn.start()
+    }
+
+    private func routeIncomingPacket(_ packet: TDPacket, from conn: TDConnection) async {
+        let connID = conn.id
+
+        if packet.header.type == .control, let msg = try? TDControlMessage.from(packet: packet) {
+            // Check if this socket is binding as a dedicated per-display video channel
+            if case .bindVideoStream(let streamID) = msg {
+                pendingConnections.removeValue(forKey: connID)
+                bindDedicatedVideoChannel(conn, for: streamID)
+                return
+            }
+
+            // Otherwise, promote pending socket to the active Control connection
+            if pendingConnections.removeValue(forKey: connID) != nil {
+                if let existing = activeControlConnection, existing.id != connID {
+                    appendLog("기존 클라이언트 Control 연결을 교체합니다.")
+                    existing.onStateChange = nil
+                    existing.onPacket = nil
+                    existing.cancel()
+                    closeAllVideoChannels()
+                }
+                activeControlConnection = conn
+                statusMessage = "연결됨"
+                let hello = TDControlMessage.hello(
+                    role: "host",
+                    hostName: Host.current().localizedName ?? "Host Mac",
+                    version: ThunderDisplayVersion.current,
+                    protocolVersion: ThunderDisplayVersion.protocolVersion
+                )
+                if let pkt = try? hello.toPacket() {
+                    conn.send(pkt)
+                }
+            }
+
+            guard activeControlConnection?.id == connID else { return }
+            await handleControlMessage(msg)
+            return
+        }
+
+        if packet.header.type == .ping {
+            let pong = TDPacket(
+                type: .pong,
+                streamID: packet.header.streamID,
+                payload: packet.payload,
+                timestampMs: packet.header.timestampMs
+            )
+            conn.send(pong)
+        }
+    }
+
+    private func bindDedicatedVideoChannel(_ conn: TDConnection, for streamID: UInt16) {
+        let oldConn = videoChannelLock.withLock { map -> TDConnection? in
+            let prev = map[streamID]
+            map[streamID] = conn
+            return prev
+        }
+        oldConn?.onStateChange = nil
+        oldConn?.onPacket = nil
+        oldConn?.cancel()
+
+        if var stat = activeStreams[streamID] {
+            stat.dedicatedChannelBound = true
+            activeStreams[streamID] = stat
+        }
+        capturePipelines[streamID]?.forceKeyframe()
+        appendLog("전용 비디오 채널 바인딩 완료: 스트림 #\(streamID + 1) (독립 TCP)")
+    }
+
+    private func removeVideoChannel(matching connID: UUID) {
+        let removedIDs = videoChannelLock.withLock { map -> [UInt16] in
+            var removed: [UInt16] = []
+            for (sid, c) in map where c.id == connID {
+                removed.append(sid)
+            }
+            for sid in removed {
+                map.removeValue(forKey: sid)
+            }
+            return removed
+        }
+        for sid in removedIDs {
+            if var stat = activeStreams[sid] {
+                stat.dedicatedChannelBound = false
+                activeStreams[sid] = stat
+            }
+        }
+    }
+
+    private func closeAllVideoChannels() {
+        let conns = videoChannelLock.withLock { map -> [TDConnection] in
+            let vals = Array(map.values)
+            map.removeAll()
+            return vals
+        }
+        for c in conns {
+            c.onStateChange = nil
+            c.onPacket = nil
+            c.cancel()
+        }
+    }
+
+    private func handleControlDisconnected(for connectionID: UUID) async {
+        guard activeControlConnection?.id == connectionID else { return }
+        await stopAllStreams()
+        closeAllVideoChannels()
+        activeControlConnection = nil
+        connectedClientName = nil
+        clientMonitors = []
+        if isListening {
+            statusMessage = "포트 \(port)에서 Client 연결 대기 중..."
+        }
+    }
+
+    private func handleControlMessage(_ msg: TDControlMessage) async {
+        switch msg {
+        case .hello(let role, let hostName, let version, _):
+            connectedClientName = "\(hostName) (\(role) v\(version))"
+            appendLog("피어 인사 수신: \(hostName) [\(role) v\(version)]")
+
+        case .monitorInventory(let monitors):
+            clientMonitors = monitors
+            let enabledList = monitors.filter { $0.enabled }
+            appendLog("Client 모니터 목록 수신: 총 \(monitors.count)대 중 \(enabledList.count)대 활성화")
+            await provisionAndStream(monitors: enabledList)
+
+        case .requestKeyframe(let streamID):
+            capturePipelines[streamID]?.forceKeyframe()
+
+        case .updateConfig(let bitrate, let fps, let hevc, let profile):
+            bitrateMbps = bitrate
+            targetFPS = fps
+            if let profile {
+                qualityProfile = profile
+            } else {
+                qualityProfile = hevc ? .crisp444 : .h264Fast
+            }
+            appendLog("스트림 설정 업데이트: \(bitrate)Mbps, \(fps)fps, \(qualityProfile.shortTag)")
+            let enabledList = clientMonitors.filter { $0.enabled }
+            if !enabledList.isEmpty {
+                await provisionAndStream(monitors: enabledList)
+            }
+
+        default:
+            break
+        }
+    }
+
+    public func applySettingsAndRestartStreams() {
+        let enabledList = clientMonitors.filter { $0.enabled }
+        guard !enabledList.isEmpty else { return }
+        Task {
+            await provisionAndStream(monitors: enabledList)
+        }
+    }
+
+    private func provisionAndStream(monitors: [TDMonitorSpec]) async {
+        await stopAllStreams()
+
+        guard TDVirtualDisplayManager.isSupported else {
+            appendLog("[Error] 현재 macOS에서 CGVirtualDisplay를 사용할 수 없습니다.")
+            return
+        }
+
+        if !CGPreflightScreenCaptureAccess() {
+            appendLog("[Warning] 화면 기록 권한이 없습니다. 권한 허용 후 다시 시도해 주세요.")
+        }
+
+        let controlConn = activeControlConnection
+        let channelLock = videoChannelLock
+
+        for spec in monitors {
+            do {
+                let vDisp = try virtualDisplayManager.createOrReplaceDisplay(for: spec) { [weak self] terminatedID in
+                    Task { @MainActor in
+                        self?.appendLog("가상 모니터 #\(terminatedID + 1) 종료됨.")
+                    }
+                }
+                appendLog("가상 모니터 생성: #\(spec.streamID + 1) \(spec.name) [\(spec.summaryLabel)] (ID=\(vDisp.displayID))")
+
+                let encConfig = TDEncoderConfig(
+                    streamID: spec.streamID,
+                    width: Int32(spec.pixelWidth),
+                    height: Int32(spec.pixelHeight),
+                    fps: targetFPS,
+                    bitrateMbps: bitrateMbps,
+                    qualityProfile: qualityProfile
+                )
+
+                let sid = spec.streamID
+                let pipeline = TDScreenCapturePipeline(
+                    streamID: sid,
+                    displayID: vDisp.displayID,
+                    encoderConfig: encConfig,
+                    onPackets: { packets in
+                        // Route through dedicated per-display TCP socket if bound, else control socket.
+                        let targetConn = channelLock.withLock { $0[sid] } ?? controlConn
+                        guard let targetConn else { return }
+                        for pkt in packets {
+                            targetConn.send(pkt)
+                        }
+                    },
+                    onError: { [weak self] errMsg in
+                        Task { @MainActor in
+                            self?.appendLog("[Capture Error] \(errMsg)")
+                        }
+                    }
+                )
+
+                try await pipeline.start()
+                capturePipelines[sid] = pipeline
+                let isDedicated = channelLock.withLock { $0[sid] != nil }
+                activeStreams[sid] = TDStreamLiveStats(
+                    streamID: sid,
+                    name: spec.name,
+                    virtualDisplayID: vDisp.displayID,
+                    resolutionText: spec.summaryLabel,
+                    profileTag: qualityProfile.shortTag,
+                    dedicatedChannelBound: isDedicated,
+                    fps: 0,
+                    mbps: 0,
+                    totalFrames: 0
+                )
+
+                let startedMsg = TDControlMessage.streamStarted(
+                    streamID: sid,
+                    virtualDisplayID: vDisp.displayID,
+                    width: spec.pixelWidth,
+                    height: spec.pixelHeight,
+                    fps: Double(targetFPS),
+                    bitrateMbps: bitrateMbps
+                )
+                if let pkt = try? startedMsg.toPacket() {
+                    activeControlConnection?.send(pkt)
+                }
+                appendLog("스트림 #\(sid + 1) 전송 시작 (\(qualityProfile.shortTag) \(bitrateMbps)Mbps @\(targetFPS)fps)")
+            } catch {
+                appendLog("[Error] 모니터 #\(spec.streamID + 1) 시작 실패: \(error.localizedDescription)")
+                let stoppedMsg = TDControlMessage.streamStopped(streamID: spec.streamID, reason: error.localizedDescription)
+                if let pkt = try? stoppedMsg.toPacket() {
+                    activeControlConnection?.send(pkt)
+                }
+            }
+        }
+    }
+
+    public func toggleLocalSelfTest() {
+        if isLocalSelfTestActive {
+            Task { await stopLocalSelfTest() }
+        } else {
+            Task { await startLocalSelfTest() }
+        }
+    }
+
+    private func startLocalSelfTest() async {
+        await stopLocalSelfTest()
+        let spec = TDMonitorSpec(
+            streamID: 99,
+            remoteDisplayID: 0,
+            name: "Local SelfTest Virtual",
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            logicalWidth: 1920,
+            logicalHeight: 1080,
+            scaleFactor: 1.0,
+            refreshRate: 60.0
+        )
+
+        do {
+            let vDisp = try virtualDisplayManager.createOrReplaceDisplay(for: spec)
+            let win = TDDisplayRenderWindow(
+                streamID: spec.streamID,
+                title: "ThunderDisplay 셀프테스트 (\(qualityProfile.shortTag) 1920×1080)",
+                targetScreen: nil,
+                fullscreenOverlay: false
+            )
+            win.setHUDVisible(true)
+            win.updateHUDText("⚡ SelfTest · 1920×1080 · \(qualityProfile.shortTag)")
+            win.show()
+            selfTestWindow = win
+
+            let encConfig = TDEncoderConfig(
+                streamID: spec.streamID,
+                width: Int32(spec.pixelWidth),
+                height: Int32(spec.pixelHeight),
+                fps: targetFPS,
+                bitrateMbps: min(bitrateMbps, 150),
+                qualityProfile: qualityProfile
+            )
+
+            let pipeline = TDScreenCapturePipeline(
+                streamID: spec.streamID,
+                displayID: vDisp.displayID,
+                encoderConfig: encConfig,
+                onPackets: { [weak win] packets in
+                    guard let win else { return }
+                    for pkt in packets {
+                        switch pkt.header.type {
+                        case .videoFormat:
+                            win.enqueueVideoFormat(pkt)
+                        case .videoFrame:
+                            win.enqueueVideoFrame(pkt)
+                        default:
+                            break
+                        }
+                    }
+                },
+                onError: { [weak self] err in
+                    Task { @MainActor in
+                        self?.appendLog("[SelfTest Error] \(err)")
+                    }
+                }
+            )
+            win.setOnNeedsKeyframe { [weak pipeline] _ in
+                pipeline?.forceKeyframe()
+            }
+
+            try await pipeline.start()
+            capturePipelines[spec.streamID] = pipeline
+            isLocalSelfTestActive = true
+            startStatsTimer()
+            appendLog("로컬 셀프테스트 시작 (\(qualityProfile.shortTag), 1920×1080)")
+        } catch {
+            appendLog("[SelfTest Error] \(error.localizedDescription)")
+            await stopLocalSelfTest()
+        }
+    }
+
+    private func stopLocalSelfTest() async {
+        if let pipe = capturePipelines.removeValue(forKey: 99) {
+            await pipe.stop()
+        }
+        virtualDisplayManager.removeDisplay(streamID: 99)
+        selfTestWindow?.close()
+        selfTestWindow = nil
+        isLocalSelfTestActive = false
+        appendLog("로컬 셀프테스트 종료.")
+    }
+
+    private func stopAllStreams() async {
+        let pipes = capturePipelines
+        capturePipelines.removeAll()
+        for (_, pipe) in pipes {
+            await pipe.stop()
+        }
+        virtualDisplayManager.removeAll()
+        activeStreams.removeAll()
+        prevSnapshots.removeAll()
+        selfTestWindow?.close()
+        selfTestWindow = nil
+        isLocalSelfTestActive = false
+    }
+
+    private func startStatsTimer() {
+        statsTimer?.invalidate()
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.updateLiveStats()
+            }
+        }
+    }
+
+    private func updateLiveStats() {
+        let now = Date()
+        for (streamID, pipe) in capturePipelines {
+            let snap = pipe.snapshotStats()
+            if let prev = prevSnapshots[streamID] {
+                let dt = max(0.1, now.timeIntervalSince(prev.time))
+                let dFrames = snap.frames >= prev.frames ? snap.frames - prev.frames : 0
+                let dBytes = snap.bytes >= prev.bytes ? snap.bytes - prev.bytes : 0
+                let fps = Double(dFrames) / dt
+                let mbps = (Double(dBytes) * 8.0) / (dt * 1_000_000.0)
+                if var stat = activeStreams[streamID] {
+                    stat.fps = fps
+                    stat.mbps = mbps
+                    stat.totalFrames = snap.frames
+                    activeStreams[streamID] = stat
+                }
+            }
+            prevSnapshots[streamID] = (snap.frames, snap.bytes, now)
+        }
+    }
+
+    private func appendLog(_ message: String) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        let line = "[\(formatter.string(from: Date()))] \(message)"
+        logs.append(line)
+        if logs.count > 120 {
+            logs.removeFirst(logs.count - 120)
+        }
+    }
+}
+
+/// Client (Display Hub Mac) session controller with:
+/// - Hot-plug physical monitor detection (automatically syncs new/removed monitors with Host Mac)
+/// - Dedicated per-display TCP video channels (zero HOL blocking for 3x 4K monitors)
+/// - Automatic reconnect + wake-from-sleep recovery
+/// - Persisted settings & toggleable mini HUD (Cmd+Opt+Shift+H)
+@MainActor
+@Observable
+public final class TDClientController {
+    private enum ConnectionTarget {
+        case hostPort(String, UInt16)
+        case endpoint(NWEndpoint, String)
+
+        var label: String {
+            switch self {
+            case .hostPort(let h, let p): return "\(h):\(p)"
+            case .endpoint(_, let name): return name
+            }
+        }
+
+        func makeConnection() -> TDConnection {
+            switch self {
+            case .hostPort(let h, let p): return TDConnection(host: h, port: p)
+            case .endpoint(let ep, _): return TDConnection(endpoint: ep)
+            }
+        }
+    }
+
+    public var localMonitors: [TDMonitorSpec] = []
+    public var discoveredPeers: [TDDiscoveredPeer] = []
+    public var manualHostIP: String {
+        didSet { prefs.clientHostIP = manualHostIP }
+    }
+    public var port: UInt16 {
+        didSet { prefs.clientPort = port }
+    }
+    public var fullscreenOverlayMode: Bool {
+        didSet { prefs.clientFullscreenOverlay = fullscreenOverlayMode }
+    }
+    public var autoReconnectEnabled: Bool {
+        didSet { prefs.clientAutoReconnect = autoReconnectEnabled }
+    }
+    public var showMiniHUD: Bool {
+        didSet {
+            prefs.clientShowMiniHUD = showMiniHUD
+            for win in renderWindows.values {
+                win.setHUDVisible(showMiniHUD)
+            }
+        }
+    }
+    public var overlaysVisible: Bool = true
+
+    public var connectionState: TDConnectionState = .idle
+    public var statusMessage: String = "Host 검색 중..."
+    public var connectedHostName: String? = nil
+    public var rxMbps: Double = 0
+    public var rttMs: Double = 0
+    public var receivedFrameCounts: [UInt16: UInt64] = [:]
+    public var logs: [String] = []
+
+    private let prefs: TDUserPreferences
+    private var browser: TDPeerBrowser?
+    private var controlConnection: TDConnection?
+    private var videoConnections: [UInt16: TDConnection] = [:]
+    private var renderWindows: [UInt16: TDDisplayRenderWindow] = [:]
+    private let fastVideoDispatchLock = OSAllocatedUnfairLock(initialState: FastVideoState())
+    private let sleepPreventer = TDDisplaySleepPreventer()
+    private var statsTimer: Timer?
+    private var reconnectTask: Task<Void, Never>?
+    private var screenChangeDebounceTask: Task<Void, Never>?
+    private var lastTarget: ConnectionTarget?
+    private var userInitiatedDisconnect: Bool = false
+
+    private var prevTotalRxBytes: UInt64 = 0
+    private var prevFrameCounts: [UInt16: UInt64] = [:]
+    private var prevStatsTime: Date = Date()
+    private var globalKeyMonitor: Any?
+    private var localKeyMonitor: Any?
+    private var screenObserver: Any?
+    private var wakeObserver: Any?
+
+    private struct FastVideoState: @unchecked Sendable {
+        var windows: [UInt16: TDDisplayRenderWindow] = [:]
+        var frameCounts: [UInt16: UInt64] = [:]
+    }
+
+    public init(preferences: TDUserPreferences = .shared) {
+        self.prefs = preferences
+        self.manualHostIP = preferences.clientHostIP
+        self.port = preferences.clientPort
+        self.fullscreenOverlayMode = preferences.clientFullscreenOverlay
+        self.autoReconnectEnabled = preferences.clientAutoReconnect
+        self.showMiniHUD = preferences.clientShowMiniHUD
+
+        rescanPhysicalMonitors()
+        startBonjourDiscovery()
+        installHotkeys()
+        installSystemObservers()
+    }
+
+    public func rescanPhysicalMonitors() {
+        let previousEnabled = Dictionary(uniqueKeysWithValues: localMonitors.map { ($0.remoteDisplayID, $0.enabled) })
+        var scanned = TDPhysicalDisplayScanner.currentMonitorSpecs()
+        for i in scanned.indices {
+            if let wasEnabled = previousEnabled[scanned[i].remoteDisplayID] {
+                scanned[i].enabled = wasEnabled
+            }
+        }
+        localMonitors = scanned
+        appendLog("물리 모니터 \(scanned.count)대 감지됨.")
+    }
+
+    public func toggleMonitor(streamID: UInt16) {
+        guard let idx = localMonitors.firstIndex(where: { $0.streamID == streamID }) else { return }
+        localMonitors[idx].enabled.toggle()
+        if case .ready = connectionState {
+            rebuildRenderWindowsAndSyncHost()
+        }
+    }
+
+    public func startBonjourDiscovery() {
+        browser?.stop()
+        let b = TDPeerBrowser()
+        b.onPeersChanged = { [weak self] peers in
+            Task { @MainActor in
+                self?.discoveredPeers = peers
+            }
+        }
+        b.start()
+        browser = b
+    }
+
+    public func connect(to peer: TDDiscoveredPeer) {
+        userInitiatedDisconnect = false
+        let target = ConnectionTarget.endpoint(peer.endpoint, peer.name)
+        connect(target: target)
+    }
+
+    public func connectManual() {
+        let trimmed = manualHostIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            appendLog("Host의 IP 주소(예: 10.99.40.1 또는 169.254.x.x)를 입력해 주세요.")
+            return
+        }
+        userInitiatedDisconnect = false
+        let target = ConnectionTarget.hostPort(trimmed, port)
+        connect(target: target)
+    }
+
+    public func disconnect() {
+        userInitiatedDisconnect = true
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        teardownConnectionsAndWindows()
+        connectionState = .idle
+        connectedHostName = nil
+        rxMbps = 0
+        rttMs = 0
+        statusMessage = "연결 해제됨"
+        appendLog("Host 연결 해제.")
+    }
+
+    public func toggleOverlaysVisibility() {
+        overlaysVisible.toggle()
+        for win in renderWindows.values {
+            if overlaysVisible {
+                win.show()
+            } else {
+                win.hide()
+            }
+        }
+        appendLog(overlaysVisible ? "전체화면 오버레이 표시" : "전체화면 오버레이 일시 숨김 (로컬 Mac 조작 가능)")
+    }
+
+    public func toggleMiniHUD() {
+        showMiniHUD.toggle()
+        appendLog(showMiniHUD ? "미니 상태 HUD 켜짐" : "미니 상태 HUD 꺼짐")
+    }
+
+    private func connect(target: ConnectionTarget) {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        teardownConnectionsAndWindows()
+        rescanPhysicalMonitors()
+
+        lastTarget = target
+        let conn = target.makeConnection()
+        let connID = conn.id
+        controlConnection = conn
+        statusMessage = "\(target.label) 연결 시도 중..."
+        appendLog("연결 시도: \(target.label)")
+
+        conn.onStateChange = { [weak self] state in
+            Task { @MainActor in
+                guard let self, self.controlConnection?.id == connID else { return }
+                self.connectionState = state
+                switch state {
+                case .connecting:
+                    self.statusMessage = "\(target.label) 연결 중..."
+                case .ready(let remote):
+                    self.statusMessage = "연결됨: \(remote)"
+                    self.appendLog("Host 연결 완료: \(remote)")
+                    self.sleepPreventer.begin()
+                    self.sendHelloAndSync()
+                    self.startStatsTimer()
+                case .failed(let err):
+                    self.statusMessage = "연결 실패: \(err)"
+                    self.appendLog("[Error] \(err)")
+                    self.teardownRenderWindowsAndVideoChannels()
+                    self.sleepPreventer.end()
+                    self.scheduleAutoReconnectIfNeeded()
+                case .cancelled:
+                    self.statusMessage = "연결 종료됨"
+                    self.teardownRenderWindowsAndVideoChannels()
+                    self.sleepPreventer.end()
+                    self.scheduleAutoReconnectIfNeeded()
+                case .idle:
+                    break
+                }
+            }
+        }
+
+        let videoLock = fastVideoDispatchLock
+        conn.onPacket = { [weak self] packet in
+            switch packet.header.type {
+            case .videoFormat:
+                let win = videoLock.withLock { $0.windows[packet.header.streamID] }
+                win?.enqueueVideoFormat(packet)
+            case .videoFrame:
+                let sid = packet.header.streamID
+                let win = videoLock.withLock { st -> TDDisplayRenderWindow? in
+                    st.frameCounts[sid, default: 0] += 1
+                    return st.windows[sid]
+                }
+                win?.enqueueVideoFrame(packet)
+            default:
+                Task { @MainActor in
+                    self?.handleControlOrPingPacket(packet)
+                }
+            }
+        }
+
+        conn.start()
+    }
+
+    private func scheduleAutoReconnectIfNeeded() {
+        guard autoReconnectEnabled, !userInitiatedDisconnect, let target = lastTarget else { return }
+        reconnectTask?.cancel()
+        statusMessage = "2초 후 자동 재연결 대기 중..."
+        reconnectTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let self, !Task.isCancelled, !self.userInitiatedDisconnect else { return }
+            self.appendLog("자동 재연결 시도: \(target.label)")
+            self.connect(target: target)
+        }
+    }
+
+    private func sendHelloAndSync() {
+        guard let conn = controlConnection else { return }
+        let hello = TDControlMessage.hello(
+            role: "client",
+            hostName: Host.current().localizedName ?? "Display-Hub",
+            version: ThunderDisplayVersion.current,
+            protocolVersion: ThunderDisplayVersion.protocolVersion
+        )
+        if let pkt = try? hello.toPacket() {
+            conn.send(pkt)
+        }
+        rebuildRenderWindowsAndSyncHost()
+    }
+
+    private func rebuildRenderWindowsAndSyncHost() {
+        teardownRenderWindowsAndVideoChannels()
+        let enabledMonitors = localMonitors.filter { $0.enabled }
+
+        for spec in enabledMonitors {
+            let screen = TDPhysicalDisplayScanner.screen(for: spec.remoteDisplayID)
+            let connRef = controlConnection
+            let win = TDDisplayRenderWindow(
+                streamID: spec.streamID,
+                title: "Host → #\(spec.streamID + 1) \(spec.name)",
+                targetScreen: screen,
+                fullscreenOverlay: fullscreenOverlayMode,
+                onNeedsKeyframe: { sid in
+                    guard let connRef else { return }
+                    if let pkt = try? TDControlMessage.requestKeyframe(streamID: sid).toPacket() {
+                        connRef.send(pkt)
+                    }
+                }
+            )
+            win.setHUDVisible(showMiniHUD)
+            win.updateHUDText("⚡ TD #\(spec.streamID + 1) · \(spec.pixelWidth)×\(spec.pixelHeight) · 대기 중")
+            if overlaysVisible {
+                win.show()
+            }
+            renderWindows[spec.streamID] = win
+        }
+
+        let snapshotWindows = renderWindows
+        fastVideoDispatchLock.withLock { st in
+            st.windows = snapshotWindows
+            st.frameCounts.removeAll()
+        }
+
+        // Open dedicated per-display TCP video connections to eliminate HOL blocking for multi-monitor 4K
+        if let target = lastTarget {
+            for spec in enabledMonitors {
+                openDedicatedVideoChannel(for: spec.streamID, target: target)
+            }
+        }
+
+        let inv = TDControlMessage.monitorInventory(monitors: localMonitors)
+        if let pkt = try? inv.toPacket() {
+            controlConnection?.send(pkt)
+            appendLog("활성 물리 모니터 \(enabledMonitors.count)대 스펙 전송 (독립 비디오 채널 \(enabledMonitors.count)개 요청)")
+        }
+    }
+
+    private func openDedicatedVideoChannel(for streamID: UInt16, target: ConnectionTarget) {
+        let vConn = target.makeConnection()
+        let videoLock = fastVideoDispatchLock
+
+        vConn.onStateChange = { [weak self] state in
+            if case .ready = state {
+                if let bindPkt = try? TDControlMessage.bindVideoStream(streamID: streamID).toPacket() {
+                    vConn.send(bindPkt)
+                }
+                Task { @MainActor in
+                    self?.appendLog("전용 비디오 채널 #\(streamID + 1) 연결 완료")
+                }
+            }
+        }
+
+        vConn.onPacket = { packet in
+            switch packet.header.type {
+            case .videoFormat:
+                let win = videoLock.withLock { $0.windows[packet.header.streamID] }
+                win?.enqueueVideoFormat(packet)
+            case .videoFrame:
+                let sid = packet.header.streamID
+                let win = videoLock.withLock { st -> TDDisplayRenderWindow? in
+                    st.frameCounts[sid, default: 0] += 1
+                    return st.windows[sid]
+                }
+                win?.enqueueVideoFrame(packet)
+            default:
+                break
+            }
+        }
+
+        videoConnections[streamID] = vConn
+        vConn.start()
+    }
+
+    private func handleControlOrPingPacket(_ packet: TDPacket) {
+        switch packet.header.type {
+        case .control:
+            if let msg = try? TDControlMessage.from(packet: packet) {
+                switch msg {
+                case .hello(_, let hostName, let version, _):
+                    connectedHostName = "\(hostName) (v\(version))"
+                    appendLog("Host 확인: \(hostName) v\(version)")
+                case .streamStarted(let sid, let vID, let w, let h, let fps, let mbps):
+                    appendLog("스트림 #\(sid + 1) 시작됨: 가상ID=\(vID), \(w)×\(h) @\(Int(fps))fps (\(mbps)Mbps)")
+                case .streamStopped(let sid, let reason):
+                    appendLog("스트림 #\(sid + 1) 중지됨: \(reason)")
+                default:
+                    break
+                }
+            }
+        case .pong:
+            let nowMs = TDMonotonicClock.milliseconds()
+            let diff = nowMs &- packet.header.timestampMs
+            if diff < 10_000 {
+                rttMs = Double(diff)
+            }
+        default:
+            break
+        }
+    }
+
+    private func teardownConnectionsAndWindows() {
+        controlConnection?.onStateChange = nil
+        controlConnection?.onPacket = nil
+        controlConnection?.cancel()
+        controlConnection = nil
+        teardownRenderWindowsAndVideoChannels()
+        sleepPreventer.end()
+        statsTimer?.invalidate()
+        statsTimer = nil
+    }
+
+    private func teardownRenderWindowsAndVideoChannels() {
+        for (_, vc) in videoConnections {
+            vc.onStateChange = nil
+            vc.onPacket = nil
+            vc.cancel()
+        }
+        videoConnections.removeAll()
+
+        fastVideoDispatchLock.withLock { st in
+            st.windows.removeAll()
+            st.frameCounts.removeAll()
+        }
+        for win in renderWindows.values {
+            win.close()
+        }
+        renderWindows.removeAll()
+        receivedFrameCounts.removeAll()
+        prevFrameCounts.removeAll()
+    }
+
+    private func startStatsTimer() {
+        statsTimer?.invalidate()
+        prevTotalRxBytes = 0
+        prevFrameCounts.removeAll()
+        prevStatsTime = Date()
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.updateClientStatsAndHUD()
+            }
+        }
+    }
+
+    private func updateClientStatsAndHUD() {
+        guard let controlConn = controlConnection else { return }
+        var totalRx = controlConn.snapshotCounters().receivedBytes
+        for vc in videoConnections.values {
+            totalRx += vc.snapshotCounters().receivedBytes
+        }
+
+        let now = Date()
+        let dt = max(0.1, now.timeIntervalSince(prevStatsTime))
+        let deltaBytes = totalRx >= prevTotalRxBytes ? totalRx - prevTotalRxBytes : 0
+        rxMbps = (Double(deltaBytes) * 8.0) / (dt * 1_000_000.0)
+        prevTotalRxBytes = totalRx
+        prevStatsTime = now
+
+        let currentCounts = fastVideoDispatchLock.withLock { $0.frameCounts }
+        receivedFrameCounts = currentCounts
+
+        for spec in localMonitors where spec.enabled {
+            let sid = spec.streamID
+            let cur = currentCounts[sid] ?? 0
+            let prev = prevFrameCounts[sid] ?? 0
+            let fps = Double(cur >= prev ? cur - prev : 0) / dt
+            let text = String(
+                format: "⚡ TD #%d · %d×%d · %.0f fps · %.1f Mbps · %.1f ms",
+                Int(sid) + 1, spec.pixelWidth, spec.pixelHeight, fps, rxMbps, rttMs
+            )
+            renderWindows[sid]?.updateHUDText(text)
+        }
+        prevFrameCounts = currentCounts
+
+        let ping = TDPacket(type: .ping, payload: Data())
+        controlConn.send(ping)
+    }
+
+    private func installHotkeys() {
+        let handler: (NSEvent) -> Void = { [weak self] event in
+            let mods = event.modifierFlags.intersection([.command, .option, .shift])
+            if mods == [.command, .option, .shift] {
+                if event.keyCode == 53 { // Esc
+                    Task { @MainActor in
+                        self?.toggleOverlaysVisibility()
+                    }
+                } else if event.keyCode == 4 { // H
+                    Task { @MainActor in
+                        self?.toggleMiniHUD()
+                    }
+                }
+            }
+        }
+        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: handler)
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            handler(event)
+            return event
+        }
+    }
+
+    private func installSystemObservers() {
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.scheduleScreenHotplugSync()
+            }
+        }
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.appendLog("시스템 잠자기 해제 감지 — 디스플레이 및 연결 상태 재동기화")
+                if case .ready = self.connectionState {
+                    self.scheduleScreenHotplugSync()
+                } else {
+                    self.scheduleAutoReconnectIfNeeded()
+                }
+            }
+        }
+    }
+
+    private func scheduleScreenHotplugSync() {
+        screenChangeDebounceTask?.cancel()
+        screenChangeDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard let self, !Task.isCancelled else { return }
+            let beforeSignature = self.localMonitors.map {
+                "\($0.remoteDisplayID):\($0.pixelWidth)x\($0.pixelHeight)@\($0.scaleFactor)"
+            }
+            self.rescanPhysicalMonitors()
+            let afterSignature = self.localMonitors.map {
+                "\($0.remoteDisplayID):\($0.pixelWidth)x\($0.pixelHeight)@\($0.scaleFactor)"
+            }
+            if beforeSignature != afterSignature {
+                self.appendLog("모니터 핫플러그 변경 감지 (\(beforeSignature.count)대 → \(afterSignature.count)대) — 자동 재동기화!")
+                if case .ready = self.connectionState {
+                    self.rebuildRenderWindowsAndSyncHost()
+                }
+            }
+        }
+    }
+
+    private func appendLog(_ message: String) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        let line = "[\(formatter.string(from: Date()))] \(message)"
+        logs.append(line)
+        if logs.count > 120 {
+            logs.removeFirst(logs.count - 120)
+        }
+    }
+}

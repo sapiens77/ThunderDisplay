@@ -80,6 +80,9 @@ public enum TDSystemCursorCapture {
             return nil
         }
 
+        // Guard against transient empty/transparent system cursor images during macOS wake/unlock.
+        guard hasVisiblePixels(in: cg) else { return nil }
+
         let mutableData = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(
             mutableData,
@@ -103,6 +106,31 @@ public enum TDSystemCursorCapture {
             hotSpotY: Double(hot.y),
             pngData: mutableData as Data
         )
+    }
+
+    /// Returns true if the cursor CGImage contains at least one non-transparent pixel.
+    public static func hasVisiblePixels(in cgImage: CGImage) -> Bool {
+        let w = cgImage.width
+        let h = cgImage.height
+        guard w >= 2, h >= 2, w <= 512, h <= 512 else { return false }
+        var rgba = [UInt8](repeating: 0, count: w * h * 4)
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &rgba,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return true
+        }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        for i in stride(from: 3, to: rgba.count, by: 4) {
+            if rgba[i] > 10 { return true }
+        }
+        return false
     }
 
     /// Decodes a received `.cursorImage` payload into a GPU-ready CGImage on the receive thread (<0.2ms).
@@ -176,7 +204,16 @@ public final class TDLiveCursorTracker: @unchecked Sendable {
     public func updateVirtualDisplays(_ displays: [UInt16: CGDirectDisplayID]) {
         lock.withLock { st in
             st.virtualDisplays = displays
+            st.hasSentAnyCursorShape = false
         }
+    }
+
+    public var isActive: Bool {
+        lock.withLock { $0.isRunning }
+    }
+
+    public var trackedDisplays: [UInt16: CGDirectDisplayID] {
+        lock.withLock { $0.virtualDisplays }
     }
 
     /// Triggers an immediate sample (e.g. hooked to NSEvent mouseMoved/Dragged for sub-ms response).

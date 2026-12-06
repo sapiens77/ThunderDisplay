@@ -118,6 +118,8 @@ public final class TDHostController {
     private var prevSnapshots: [UInt16: (frames: UInt64, bytes: UInt64, time: Date)] = [:]
     private var recoveryPolicy = TDHostRecoveryPolicy()
     private var recoveryTask: Task<Void, Never>?
+    private var activeProvisionTask: Task<Void, Never>?
+    private var provisionGeneration: UInt64 = 0
     private var hostWorkspaceObservers: [NSObjectProtocol] = []
     private var hostDistributedObservers: [NSObjectProtocol] = []
 
@@ -377,7 +379,7 @@ public final class TDHostController {
             clientMonitors = monitors
             let enabledList = monitors.filter { $0.enabled }
             appendLog("Client 모니터 목록 수신: 총 \(monitors.count)대 중 \(enabledList.count)대 활성화")
-            await provisionAndStream(monitors: enabledList)
+            launchSerializedProvision(monitors: enabledList)
 
         case .requestKeyframe(let streamID):
             capturePipelines[streamID]?.forceKeyframe()
@@ -393,7 +395,7 @@ public final class TDHostController {
             appendLog("스트림 설정 업데이트: \(bitrate)Mbps, \(fps)fps, \(qualityProfile.shortTag)")
             let enabledList = clientMonitors.filter { $0.enabled }
             if !enabledList.isEmpty {
-                await provisionAndStream(monitors: enabledList)
+                launchSerializedProvision(monitors: enabledList)
             }
 
         default:
@@ -404,13 +406,25 @@ public final class TDHostController {
     public func applySettingsAndRestartStreams() {
         let enabledList = clientMonitors.filter { $0.enabled }
         guard !enabledList.isEmpty else { return }
-        Task {
-            await provisionAndStream(monitors: enabledList)
+        launchSerializedProvision(monitors: enabledList)
+    }
+
+    /// Serializes provisionAndStream calls via a monotonic generation token so overlapping
+    /// sleep/wake + monitorInventory bursts can never leave a stale task overwriting live displays or cursorTracker.
+    private func launchSerializedProvision(monitors: [TDMonitorSpec]) {
+        provisionGeneration &+= 1
+        let gen = provisionGeneration
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        activeProvisionTask?.cancel()
+        activeProvisionTask = Task { @MainActor [weak self] in
+            await self?.provisionAndStream(monitors: monitors, generation: gen)
         }
     }
 
-    private func provisionAndStream(monitors: [TDMonitorSpec]) async {
-        await stopAllStreams()
+    private func provisionAndStream(monitors: [TDMonitorSpec], generation: UInt64) async {
+        await stopAllStreams(cancelProvision: false)
+        guard provisionGeneration == generation, !Task.isCancelled else { return }
 
         guard TDVirtualDisplayManager.isSupported else {
             appendLog("[Error] 현재 macOS에서 CGVirtualDisplay를 사용할 수 없습니다.")
@@ -452,6 +466,7 @@ public final class TDHostController {
         if !provisionedSpecs.isEmpty {
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
+        guard provisionGeneration == generation, !Task.isCancelled else { return }
 
         // Phase 2: Start ScreenCaptureKit + VideoToolbox pipelines with transient-error retries.
         for item in provisionedSpecs {
@@ -475,6 +490,7 @@ public final class TDHostController {
             var startedPipeline: TDScreenCapturePipeline?
 
             for attempt in 1...3 {
+                guard provisionGeneration == generation, !Task.isCancelled else { return }
                 let pipeline = TDScreenCapturePipeline(
                     streamID: sid,
                     displayID: displayID,
@@ -505,12 +521,17 @@ public final class TDHostController {
                 )
                 do {
                     try await pipeline.start()
+                    guard provisionGeneration == generation, !Task.isCancelled else {
+                        await pipeline.stop()
+                        return
+                    }
                     startedPipeline = pipeline
                     lastError = nil
                     break
                 } catch {
                     lastError = error
                     await pipeline.stop()
+                    guard provisionGeneration == generation, !Task.isCancelled else { return }
                     appendLog("[Retry \(attempt)/3] 모니터 #\(sid + 1) 캡처 시작 대기: \(error.localizedDescription)")
                     if attempt < 3 {
                         try? await Task.sleep(nanoseconds: UInt64(attempt) * 500_000_000)
@@ -561,22 +582,53 @@ public final class TDHostController {
             }
         }
 
+        guard provisionGeneration == generation, !Task.isCancelled else { return }
         // Start 240Hz + event-driven zero-latency hardware cursor relay if enabled
         if hardwareCursorRelayEnabled && !createdVirtualMap.isEmpty {
-            cursorTracker.start(virtualDisplays: createdVirtualMap) { pkt in
-                controlConn?.send(pkt)
-            }
-            if hostMouseMonitor == nil {
-                let tracker = cursorTracker
-                hostMouseMonitor = NSEvent.addGlobalMonitorForEvents(
-                    matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
-                ) { _ in
-                    tracker.poke()
-                }
-            }
+            startOrSyncCursorTracker(virtualDisplays: createdVirtualMap, controlConn: controlConn)
             appendLog("⚡ 0.5ms 하드웨어 커서 릴레이 활성화 (\(createdVirtualMap.count)대 모니터)")
         } else {
             cursorTracker.stop()
+        }
+    }
+
+    private func startOrSyncCursorTracker(
+        virtualDisplays: [UInt16: CGDirectDisplayID],
+        controlConn: TDConnection?
+    ) {
+        guard hardwareCursorRelayEnabled, !virtualDisplays.isEmpty, let controlConn else {
+            cursorTracker.stop()
+            return
+        }
+        cursorTracker.start(virtualDisplays: virtualDisplays) { pkt in
+            controlConn.send(pkt)
+        }
+        if hostMouseMonitor == nil {
+            let tracker = cursorTracker
+            hostMouseMonitor = NSEvent.addGlobalMonitorForEvents(
+                matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+            ) { _ in
+                tracker.poke()
+            }
+        }
+    }
+
+    /// 1-second self-healing invariant: ensures the Host cursor tracker stays alive and bound to the
+    /// exact current CGVirtualDisplay IDs even across macOS sleep/wake or overlapping reconnects.
+    private func syncCursorTrackerWithLiveDisplays() {
+        guard hardwareCursorRelayEnabled else {
+            if cursorTracker.isActive { cursorTracker.stop() }
+            return
+        }
+        guard let controlConn = activeControlConnection, !activeStreams.isEmpty else { return }
+        var liveMap: [UInt16: CGDirectDisplayID] = [:]
+        for disp in virtualDisplayManager.activeDisplays {
+            liveMap[disp.streamID] = disp.displayID
+        }
+        guard !liveMap.isEmpty else { return }
+        if !cursorTracker.isActive || cursorTracker.trackedDisplays != liveMap {
+            startOrSyncCursorTracker(virtualDisplays: liveMap, controlConn: controlConn)
+            appendLog("⚡ 커서 트래커 자동 재동기화 (\(liveMap.count)대 활성 가상 모니터)")
         }
     }
 
@@ -675,7 +727,12 @@ public final class TDHostController {
         appendLog("로컬 셀프테스트 종료.")
     }
 
-    private func stopAllStreams() async {
+    private func stopAllStreams(cancelProvision: Bool = true) async {
+        if cancelProvision {
+            provisionGeneration &+= 1
+            activeProvisionTask?.cancel()
+            activeProvisionTask = nil
+        }
         recoveryTask?.cancel()
         recoveryTask = nil
         cursorTracker.stop()
@@ -779,6 +836,10 @@ public final class TDHostController {
         guard activeControlConnection != nil, !enabledMonitors.isEmpty else { return }
         guard !recoveryPolicy.isScreenLocked else { return }
 
+        provisionGeneration &+= 1
+        let gen = provisionGeneration
+        activeProvisionTask?.cancel()
+        activeProvisionTask = nil
         recoveryTask?.cancel()
         recoveryTask = Task { @MainActor [weak self] in
             let retryDelaysNs: [UInt64] = [
@@ -788,10 +849,10 @@ public final class TDHostController {
             ]
             for (attempt, waitNs) in retryDelaysNs.enumerated() {
                 try? await Task.sleep(nanoseconds: waitNs)
-                guard let self, !Task.isCancelled else { return }
+                guard let self, !Task.isCancelled, self.provisionGeneration == gen else { return }
                 guard !self.recoveryPolicy.isScreenLocked, self.activeControlConnection != nil else { return }
 
-                let ok = await self.recoverCapturePipelinesInPlace(reason: reason, attempt: attempt + 1)
+                let ok = await self.recoverCapturePipelinesInPlace(reason: reason, attempt: attempt + 1, generation: gen)
                 if ok {
                     return
                 }
@@ -809,9 +870,10 @@ public final class TDHostController {
 
     /// Restarts dead ScreenCaptureKit + VideoToolbox pipelines after screen lock/wake
     /// while preserving existing live CGVirtualDisplay instances so user windows never jump!
-    private func recoverCapturePipelinesInPlace(reason: String, attempt: Int) async -> Bool {
+    private func recoverCapturePipelinesInPlace(reason: String, attempt: Int, generation: UInt64) async -> Bool {
         let monitors = clientMonitors.filter { $0.enabled }
         guard let controlConn = activeControlConnection, !monitors.isEmpty else { return true }
+        guard provisionGeneration == generation, !Task.isCancelled else { return true }
 
         // Stop only capture pipelines; keep live CGVirtualDisplay instances untouched!
         let oldPipes = capturePipelines
@@ -819,6 +881,7 @@ public final class TDHostController {
         for (_, pipe) in oldPipes {
             await pipe.stop()
         }
+        guard provisionGeneration == generation, !Task.isCancelled else { return true }
 
         let channelLock = videoChannelLock
         var liveVirtualMap: [UInt16: CGDirectDisplayID] = [:]
@@ -880,6 +943,10 @@ public final class TDHostController {
                 )
 
                 try await pipeline.start()
+                guard provisionGeneration == generation, !Task.isCancelled else {
+                    await pipeline.stop()
+                    return true
+                }
                 capturePipelines[sid] = pipeline
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 350_000_000)
@@ -891,10 +958,9 @@ public final class TDHostController {
             }
         }
 
+        guard provisionGeneration == generation, !Task.isCancelled else { return true }
         if hardwareCursorRelayEnabled && !liveVirtualMap.isEmpty {
-            cursorTracker.start(virtualDisplays: liveVirtualMap) { pkt in
-                controlConn.send(pkt)
-            }
+            startOrSyncCursorTracker(virtualDisplays: liveVirtualMap, controlConn: controlConn)
         }
 
         if allSucceeded {
@@ -931,6 +997,7 @@ public final class TDHostController {
             }
             prevSnapshots[streamID] = (snap.frames, snap.bytes, now)
         }
+        syncCursorTrackerWithLiveDisplays()
     }
 
     private func appendLog(_ message: String) {

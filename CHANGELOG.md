@@ -4,6 +4,17 @@ All notable changes to **ThunderDisplay** from initial concept through the lates
 
 ---
 
+## [0.4.9] — 2026-12-06 — Sleep/Wake Provisioning Serialization & Cursor Self-Healing
+- **Generation-Serialized Provisioning (`SessionControllers.swift`)**:
+  - Fixed a sleep/wake race condition where concurrent `monitorInventory` provisioning and `didWake`/`screenIsUnlocked` recovery allowed a superseded task holding destroyed virtual display IDs to overwrite `TDLiveCursorTracker` after newer displays were already live.
+  - Added monotonic `provisionGeneration` cancellation guards across every `await` boundary in `provisionAndStream` and `recoverCapturePipelinesInPlace`.
+- **1-Second Self-Healing Cursor Sync & Blank-Cursor Guard (`SessionControllers.swift`, `CursorRelay.swift`)**:
+  - `syncCursorTrackerWithLiveDisplays()` automatically verifies every second that `TDLiveCursorTracker` is active and bound to the exact live `virtualDisplayManager.activeDisplays` map.
+  - Added `TDSystemCursorCapture.hasVisiblePixels(in:)` guard so transient transparent/empty system cursors during wake transitions can never replace the visible GPU cursor overlay.
+- **Tests**: 19/19 executed PASS (`0.999s`, verifying transparent cursor rejection and tracker display-map sync).
+
+---
+
 ## [0.4.8] — 2026-12-06 — Live Dynamic System Cursor Shape Sync
 - **Real-Time Dynamic System Cursor Sync (`Protocol.swift`, `CursorRelay.swift`, `DisplayRenderer.swift`)**:
   - Added binary `TDPacketType.cursorImage` (`TDCursorImagePayload`) to stream the Host Mac's live Retina 2× macOS system cursor (`NSCursor.currentSystem`) + exact `hotSpot` ONLY when `CGSCurrentCursorSeed()` changes (~1–2KB lossless PNG on shape change, zero bandwidth overhead while moving).

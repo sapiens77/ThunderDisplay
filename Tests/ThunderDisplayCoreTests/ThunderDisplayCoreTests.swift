@@ -9,7 +9,7 @@ import os
 final class ThunderDisplayCoreTests: XCTestCase {
 
     func testVersionMetadata() {
-        XCTAssertEqual(ThunderDisplayVersion.current, "0.4.8")
+        XCTAssertEqual(ThunderDisplayVersion.current, "0.4.9")
         XCTAssertEqual(ThunderDisplayVersion.protocolVersion, 1)
         XCTAssertEqual(ThunderDisplayVersion.bonjourServiceType, "_thunderdisplay._tcp")
         // Verify odd encoder dimensions are normalized to even for NV12/HEVC compatibility.
@@ -867,5 +867,31 @@ final class ThunderDisplayCoreTests: XCTestCase {
         // Crosshair hotspot (16, 16) in 32x32 -> exact (0.5, 0.5) CALayer anchorPoint!
         XCTAssertEqual(snap.appearance?.layerAnchorPoint.x ?? -1, 0.5, accuracy: 0.001)
         XCTAssertEqual(snap.appearance?.layerAnchorPoint.y ?? -1, 0.5, accuracy: 0.001)
+
+        // Verify visible-pixel guard rejects completely transparent cursor images (e.g. transient wake frames)
+        XCTAssertTrue(TDSystemCursorCapture.hasVisiblePixels(in: cg))
+        let cs = CGColorSpaceCreateDeviceRGB()
+        if let emptyCtx = CGContext(
+            data: nil,
+            width: 32,
+            height: 32,
+            bitsPerComponent: 8,
+            bytesPerRow: 32 * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ), let emptyCG = emptyCtx.makeImage() {
+            XCTAssertFalse(TDSystemCursorCapture.hasVisiblePixels(in: emptyCG), "Transparent cursor image must be rejected")
+        }
+
+        // Verify tracker display map updates cleanly
+        let tracker = TDLiveCursorTracker()
+        XCTAssertFalse(tracker.isActive)
+        tracker.start(virtualDisplays: [0: 214, 1: 215]) { _ in }
+        XCTAssertTrue(tracker.isActive)
+        XCTAssertEqual(tracker.trackedDisplays, [0: 214, 1: 215])
+        tracker.updateVirtualDisplays([0: 220, 1: 221, 2: 222])
+        XCTAssertEqual(tracker.trackedDisplays, [0: 220, 1: 221, 2: 222])
+        tracker.stop()
+        XCTAssertFalse(tracker.isActive)
     }
 }
